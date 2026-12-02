@@ -24,7 +24,8 @@ build.rs            # compiles native/lumi_chrome.c via cc
 
 src/
 ├── main.rs           # eframe entry point, config load, viewport setup
-├── app.rs            # App state, tabs, key encoding, grid + chrome rendering, config hot-reload
+├── app.rs            # App state, tabs, key encoding, window chrome, config hot-reload
+├── render.rs         # Cell metrics, xterm palette resolution, styled-span formatting
 ├── pty.rs            # PTY spawn, VT parsing, screen snapshots, scrollback search
 ├── config.rs         # TOML load-or-create, defaults
 ├── agent_status.rs   # process-tree scan, agent matching, per-tab state
@@ -37,9 +38,9 @@ native/
 
 The data path: PTY output → `vt100` parser (in `pty.rs`) → screen snapshot → `app.rs` draws it with egui. Keyboard input goes the other way: egui key event → byte sequence in `app.rs` → written to the PTY.
 
-Line counts for reference: `app.rs` ~1.8k, `pty.rs` ~700, `config.rs` ~230, `chrome_bridge.rs` ~170, `main.rs` ~40.
+Line counts for reference: `app.rs` ~1.7k, `pty.rs` ~890, `render.rs` ~270, `agent_status.rs` ~520, `config.rs` ~230, `chrome_bridge.rs` ~170, `main.rs` ~40.
 
-Tests sit in each module under `#[cfg(test)]`, 74 in total: agent detection and state transitions in `agent_status.rs`; key encoding, config hot-reload, and palette/grid resolution in `app.rs`; parser and snapshot behaviour in `pty.rs`; palette resolution in `chrome_bridge.rs`; config loading in `config.rs`.
+Tests sit in each module under `#[cfg(test)]`, 74 in total: agent detection and state transitions in `agent_status.rs`; key encoding and config hot-reload in `app.rs`; palette resolution and grid sizing in `render.rs`; parser and snapshot behaviour in `pty.rs`; chrome palette resolution in `chrome_bridge.rs`; config loading in `config.rs`.
 
 ## Background I Already Have
 
@@ -54,6 +55,6 @@ This is prior knowledge, not a finished curriculum. It's here so you don't have 
 
 ## Conventions
 
-- Keep the split: parsing and screen state in `pty.rs`, drawing in `app.rs`, FFI in `chrome_bridge.rs`. If something straddles two, it probably wants to be one.
+- Keep the split: parsing and screen state in `pty.rs`, cell measurement and color resolution in `render.rs`, drawing in `app.rs`, FFI in `chrome_bridge.rs`. If something straddles two, it probably wants to be one.
 - Run `cargo clippy` and `cargo test` before calling anything done.
 - `src/app.rs` is the largest file and the one that grows fastest. If a change makes it meaningfully worse, split it.
