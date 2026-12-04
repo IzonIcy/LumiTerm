@@ -3,6 +3,7 @@ mod app;
 mod chrome_bridge;
 mod config;
 mod pty;
+mod render;
 
 use app::LumiTermApp;
 use config::AppConfig;
