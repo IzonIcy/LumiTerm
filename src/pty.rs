@@ -37,7 +37,8 @@ pub struct StyledSpan {
 #[derive(Clone, Debug)]
 pub struct TerminalSnapshot {
     pub rows: Vec<Vec<StyledSpan>>,
-    pub at_scrollback_top: bool,
+    /// True when the view sits above the live screen.
+    pub scrolled_back: bool,
 }
 
 pub struct TerminalSession {
@@ -446,7 +447,7 @@ pub fn screen_to_snapshot(parser: &Parser) -> TerminalSnapshot {
 
     TerminalSnapshot {
         rows: styled_rows,
-        at_scrollback_top: screen.scrollback() > 0,
+        scrolled_back: screen.scrollback() > 0,
     }
 }
 
@@ -497,7 +498,7 @@ mod tests {
         );
         assert_eq!(snapshot.rows[0][0].style.fg, Color::Default);
         assert!(!snapshot.rows[0][0].style.bold);
-        assert!(!snapshot.at_scrollback_top);
+        assert!(!snapshot.scrolled_back);
     }
 
     #[test]
@@ -544,7 +545,7 @@ mod tests {
         parser.screen_mut().set_scrollback(1);
         let snapshot = screen_to_snapshot(&parser);
 
-        assert!(snapshot.at_scrollback_top);
+        assert!(snapshot.scrolled_back);
         assert!(
             snapshot
                 .rows

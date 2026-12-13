@@ -44,7 +44,6 @@ struct TerminalTab {
     /// still in flight can never land on the wrong tab.
     id: u64,
     title: String,
-    follow_output: bool,
     session: TerminalSession,
     snapshot: TerminalSnapshot,
     session_closed: bool,
@@ -64,7 +63,6 @@ impl TerminalTab {
         Ok(Self {
             id,
             title: title.into(),
-            follow_output: true,
             session,
             snapshot,
             session_closed: false,
@@ -320,7 +318,6 @@ impl LumiTermApp {
             && let Some(tab) = self.active_tab_mut()
         {
             tab.scroll(wheel_lines);
-            tab.follow_output = false;
         }
 
         let events = ctx.input(|input| input.events.clone());
@@ -337,9 +334,6 @@ impl LumiTermApp {
                     }
                     let filtered: String = text.chars().filter(|char| !char.is_control()).collect();
                     if !filtered.is_empty() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.follow_output = true;
-                        }
                         self.send_text(&filtered);
                     }
                 }
@@ -359,9 +353,6 @@ impl LumiTermApp {
                         })
                         .collect();
                     if !filtered.is_empty() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.follow_output = true;
-                        }
                         // Bracketed paste mode: wrap with ESC[200~ ... ESC[201~
                         // This lets the shell distinguish pasted text from typed input.
                         let bracketed = format!("\x1b[200~{}\x1b[201~", filtered);
@@ -399,21 +390,18 @@ impl LumiTermApp {
                     if key == egui::Key::PageUp && modifiers.shift {
                         if let Some(tab) = self.active_tab_mut() {
                             tab.scroll(10);
-                            tab.follow_output = false;
                         }
                         continue;
                     }
                     if key == egui::Key::PageDown && modifiers.shift {
                         if let Some(tab) = self.active_tab_mut() {
                             tab.scroll(-10);
-                            tab.follow_output = false;
                         }
                         continue;
                     }
                     if key == egui::Key::End && modifiers.ctrl {
                         if let Some(tab) = self.active_tab_mut() {
                             tab.jump_to_live();
-                            tab.follow_output = true;
                         }
                         continue;
                     }
@@ -426,9 +414,6 @@ impl LumiTermApp {
                     }
 
                     if let Some(bytes) = map_key_to_bytes(key, modifiers) {
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.follow_output = true;
-                        }
                         self.send_bytes(&bytes);
                     }
                 }
@@ -438,18 +423,22 @@ impl LumiTermApp {
     }
 
     fn send_text(&mut self, text: &str) {
-        if let Some(tab) = self.active_tab_mut()
-            && let Err(error) = tab.session.send_text(text)
-        {
-            self.status_message = Some(format!("input error: {error}"));
+        if let Some(tab) = self.active_tab_mut() {
+            // Typing at a prompt means looking at the prompt, so input always
+            // leaves the scrollback view.
+            tab.jump_to_live();
+            if let Err(error) = tab.session.send_text(text) {
+                self.status_message = Some(format!("input error: {error}"));
+            }
         }
     }
 
     fn send_bytes(&mut self, bytes: &[u8]) {
-        if let Some(tab) = self.active_tab_mut()
-            && let Err(error) = tab.session.send_bytes(bytes)
-        {
-            self.status_message = Some(format!("input error: {error}"));
+        if let Some(tab) = self.active_tab_mut() {
+            tab.jump_to_live();
+            if let Err(error) = tab.session.send_bytes(bytes) {
+                self.status_message = Some(format!("input error: {error}"));
+            }
         }
     }
 
@@ -644,11 +633,7 @@ impl LumiTermApp {
             .show(ui, |ui| {
                 let is_scrollback = self
                     .active_tab()
-                    .is_some_and(|tab| tab.snapshot.at_scrollback_top);
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.follow_output = tab.follow_output && !is_scrollback;
-                }
-
+                    .is_some_and(|tab| tab.snapshot.scrolled_back);
                 if is_scrollback {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         Frame::new()
@@ -774,11 +759,7 @@ impl LumiTermApp {
     fn run_search(&mut self) -> Option<usize> {
         let query = self.search_query.clone();
         let tab = self.active_tab_mut()?;
-        let hit = tab.search(&query);
-        if hit.is_some() {
-            tab.follow_output = false;
-        }
-        hit
+        tab.search(&query)
     }
 
     fn draw_search_bar(&mut self, ui: &mut egui::Ui) {
@@ -854,15 +835,11 @@ impl eframe::App for LumiTermApp {
         if let Some(tab) = self.active_tab_mut() {
             let has_updates = tab.session.poll_output();
             if has_updates {
-                if tab.follow_output {
-                    tab.session.jump_to_live_output();
-                }
-                tab.snapshot = tab.session.snapshot();
+                tab.refresh();
                 ctx.request_repaint();
             }
             if tab.session.is_closed() && !tab.session_closed {
                 tab.session_closed = true;
-                tab.follow_output = false;
                 self.status_message = Some("Session ended. Restart to continue.".to_owned());
             }
         }
@@ -1586,7 +1563,7 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
                 vec![plain_span("  padded  "), plain_span(" ")],
                 vec![plain_span("   ")],
             ],
-            at_scrollback_top: false,
+            scrolled_back: false,
         };
         assert_eq!(snapshot_to_plain_text(&snapshot), "hello world\n  padded\n");
     }
@@ -1595,7 +1572,7 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
     fn snapshot_to_plain_text_empty_snapshot_is_empty_string() {
         let snapshot = TerminalSnapshot {
             rows: Vec::new(),
-            at_scrollback_top: false,
+            scrolled_back: false,
         };
         assert_eq!(snapshot_to_plain_text(&snapshot), "");
     }
@@ -1772,13 +1749,13 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
             poll_until(&mut tab, deadline, "line-40"),
             "cat should echo all forty lines back through the PTY"
         );
-        assert!(!tab.snapshot.at_scrollback_top);
+        assert!(!tab.snapshot.scrolled_back);
 
         let live = snapshot_to_plain_text(&tab.snapshot);
         tab.scroll(5);
 
         assert!(
-            tab.snapshot.at_scrollback_top,
+            tab.snapshot.scrolled_back,
             "five lines back is scrollback, not the live screen"
         );
         assert_ne!(
