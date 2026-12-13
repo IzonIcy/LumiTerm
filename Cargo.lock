@@ -1871,7 +1871,6 @@ name = "lumi-term"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "cc",
  "directories",
  "eframe",
  "portable-pty",

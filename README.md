@@ -92,7 +92,7 @@ Unknown keys are ignored, and the file is re-read every couple of seconds, so yo
 PTY process -> vt100 parser and screen state (src/pty.rs) -> egui draw (src/app.rs) -> pixels
 ```
 
-The PTY spawns your shell, reads its output, and parses escape sequences into a screen snapshot. Each frame draws that snapshot with egui. A small C bridge carries tab and window chrome state across the FFI boundary, and Rust's build script compiles it at build time. I wrote the thing to learn the whole path from keystroke to lit pixel.
+The PTY spawns your shell, reads its output, and parses escape sequences into a screen snapshot. Each frame draws that snapshot with egui. I wrote the thing to learn the whole path from keystroke to lit pixel.
 
 ```
 src/
@@ -101,11 +101,7 @@ src/
 ├── pty.rs            # PTY spawn, VT parsing, screen snapshots, scrollback search
 ├── agent_status.rs   # process-tree scan, agent matching, per-tab state
 ├── config.rs         # TOML load-or-create, defaults
-└── chrome_bridge.rs  # FFI declarations for the native C chrome bridge
-
-native/
-├── lumi_chrome.c     # tab/window chrome state across the FFI boundary
-└── lumi_chrome.h
+└── chrome.rs         # active tab, window maximize, chrome alpha values
 ```
 
 ## What it does not do yet
@@ -132,4 +128,4 @@ CI runs fmt, clippy with warnings as errors, tests, and `cargo check` on Ubuntu.
 
 ## Requirements
 
-Rust toolchain, a C11 compiler for the bridge, and macOS 12+ or Linux with Wayland or X11. On Linux the link step needs the X11 and Mesa development headers: `libx11-dev`, `libxext-dev`, `libxft-dev`, `libxinerama-dev`, `libxcursor-dev`, `libxrandr-dev`, `libxi-dev`, `libgl1-mesa-dev`, `libegl1-mesa-dev`.
+Rust toolchain and macOS 12+ or Linux with Wayland or X11. On Linux the link step needs the X11 and Mesa development headers: `libx11-dev`, `libxext-dev`, `libxft-dev`, `libxinerama-dev`, `libxcursor-dev`, `libxrandr-dev`, `libxi-dev`, `libgl1-mesa-dev`, `libegl1-mesa-dev`.

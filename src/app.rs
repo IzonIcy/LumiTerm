@@ -1,6 +1,6 @@
 use crate::{
     agent_status::{AgentMonitor, AgentState, AgentStatus, WatchTarget, post_notification},
-    chrome_bridge::{ChromeBridge, OpacityProfile},
+    chrome::{ChromeState, OpacityProfile, default_opacity_profile},
     config::AppConfig,
     pty::{TerminalSession, TerminalSnapshot},
     render::{
@@ -29,6 +29,7 @@ struct ChromePalette {
     terminal_border: Color32,
     text_primary: Color32,
     text_muted: Color32,
+    shadow: Color32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -115,7 +116,7 @@ fn poll_config_change(
 
 impl Default for ChromePalette {
     fn default() -> Self {
-        Self::from_opacity_profile(ChromeBridge::default_opacity_profile())
+        Self::from_opacity_profile(default_opacity_profile())
     }
 }
 
@@ -141,6 +142,7 @@ impl ChromePalette {
             ),
             text_primary: Color32::from_rgb(232, 236, 246),
             text_muted: Color32::from_rgb(156, 162, 178),
+            shadow: Color32::from_rgba_unmultiplied(0, 0, 0, profile.shadow_alpha),
         }
     }
 }
@@ -148,7 +150,7 @@ impl ChromePalette {
 pub struct LumiTermApp {
     config: AppConfig,
     tabs: Vec<TerminalTab>,
-    chrome: ChromeBridge,
+    chrome: ChromeState,
     status_message: Option<String>,
     session_title: String,
     rows: u16,
@@ -195,7 +197,7 @@ impl LumiTermApp {
         Ok(Self {
             config,
             tabs,
-            chrome: ChromeBridge::new(1),
+            chrome: ChromeState::new(),
             status_message: None,
             session_title: format_session_title(),
             rows,
@@ -226,7 +228,7 @@ impl LumiTermApp {
         Self {
             config,
             tabs: Vec::new(),
-            chrome: ChromeBridge::new(0),
+            chrome: ChromeState::new(),
             status_message: Some(message),
             session_title: "Lumi-Term".to_owned(),
             rows: MIN_TERM_ROWS,
@@ -245,11 +247,11 @@ impl LumiTermApp {
     }
 
     fn active_tab(&self) -> Option<&TerminalTab> {
-        self.tabs.get(self.chrome.active_tab())
+        self.tabs.get(self.chrome.active_tab(self.tabs.len()))
     }
 
     fn active_tab_mut(&mut self) -> Option<&mut TerminalTab> {
-        let active = self.chrome.active_tab();
+        let active = self.chrome.active_tab(self.tabs.len());
         self.tabs.get_mut(active)
     }
 
@@ -259,9 +261,8 @@ impl LumiTermApp {
         match self.build_tab(title, id) {
             Ok(tab) => {
                 self.tabs.push(tab);
-                self.chrome.set_tab_count(self.tabs.len());
                 self.chrome
-                    .set_active_tab(self.tabs.len().saturating_sub(1));
+                    .set_active_tab(self.tabs.len() - 1, self.tabs.len());
             }
             Err(error) => {
                 self.status_message = Some(format!("new tab failed: {error}"));
@@ -275,12 +276,11 @@ impl LumiTermApp {
         if self.tabs.len() <= 1 {
             return;
         }
-        let active = self.chrome.active_tab();
+        let active = self.chrome.active_tab(self.tabs.len());
         let mut tab = self.tabs.remove(active);
         tab.session.shutdown();
-        self.chrome.set_tab_count(self.tabs.len());
         let next = active.min(self.tabs.len() - 1);
-        self.chrome.set_active_tab(next);
+        self.chrome.set_active_tab(next, self.tabs.len());
     }
 
     fn build_tab(&self, title: impl Into<String>, id: u64) -> Result<TerminalTab> {
@@ -299,7 +299,7 @@ impl LumiTermApp {
     }
 
     fn restart_active_tab(&mut self) {
-        let active = self.chrome.active_tab();
+        let active = self.chrome.active_tab(self.tabs.len());
         if let Some(tab) = self.tabs.get_mut(active) {
             match TerminalSession::new(self.rows, self.cols, &self.config.terminal) {
                 Ok(session) => {
@@ -321,13 +321,13 @@ impl LumiTermApp {
     }
 
     fn select_next_tab(&mut self) {
-        self.chrome.set_tab_count(self.tabs.len());
-        self.chrome.next_tab();
+        let tab_count = self.tabs.len();
+        self.chrome.next_tab(tab_count);
     }
 
     fn select_previous_tab(&mut self) {
-        self.chrome.set_tab_count(self.tabs.len());
-        self.chrome.previous_tab();
+        let tab_count = self.tabs.len();
+        self.chrome.previous_tab(tab_count);
     }
 
     fn ingest_events(&mut self, ctx: &egui::Context) {
@@ -560,7 +560,7 @@ impl LumiTermApp {
     }
 
     fn draw_tabbar(&mut self, ui: &mut egui::Ui, palette: ChromePalette) {
-        self.chrome.set_tab_count(self.tabs.len());
+        let tab_count = self.tabs.len();
         Frame::new()
             .fill(palette.tabbar_bg)
             .stroke(Stroke::new(1.0, palette.window_border.gamma_multiply(0.6)))
@@ -578,7 +578,7 @@ impl LumiTermApp {
                             ui,
                             &(index + 1).to_string(),
                             &tab.title,
-                            index == self.chrome.active_tab(),
+                            index == self.chrome.active_tab(tab_count),
                             palette,
                         ) {
                             clicked_tab = Some(index);
@@ -587,7 +587,7 @@ impl LumiTermApp {
                     }
 
                     if let Some(index) = clicked_tab {
-                        self.chrome.set_active_tab(index);
+                        self.chrome.set_active_tab(index, tab_count);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -623,12 +623,17 @@ impl LumiTermApp {
                     .inner_margin(Margin::symmetric(10, 8)),
             )
             .show_collapsible(ui, &mut open, |ui| {
-                draw_agent_rows(ui, &self.tabs, self.chrome.active_tab(), palette)
+                draw_agent_rows(
+                    ui,
+                    &self.tabs,
+                    self.chrome.active_tab(self.tabs.len()),
+                    palette,
+                )
             });
         self.agent_sidebar_open = open;
 
         if let Some(clicked) = clicked.and_then(|panel| panel.inner) {
-            self.chrome.set_active_tab(clicked);
+            self.chrome.set_active_tab(clicked, self.tabs.len());
         }
     }
 
@@ -889,7 +894,7 @@ impl eframe::App for LumiTermApp {
         // Background tabs must keep draining their PTYs or an output-heavy
         // job in a hidden tab buffers unbounded bytes in the channel. Their
         // snapshots stay stale until focused, which is the documented trade.
-        let active = self.chrome.active_tab();
+        let active = self.chrome.active_tab(self.tabs.len());
         for (index, tab) in self.tabs.iter_mut().enumerate() {
             if index != active {
                 tab.session.poll_output();
@@ -908,7 +913,7 @@ impl eframe::App for LumiTermApp {
                 offset: [0, 10],
                 blur: 32,
                 spread: 0,
-                color: Color32::from_rgba_unmultiplied(0, 0, 0, 42),
+                color: palette.shadow,
             })
             .outer_margin(Margin::same(8))
             .inner_margin(Margin::same(0))
@@ -1665,12 +1670,12 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
         );
         assert_eq!(palette.text_primary, Color32::from_rgb(232, 236, 246));
         assert_eq!(palette.text_muted, Color32::from_rgb(156, 162, 178));
+        assert_eq!(palette.shadow, Color32::from_rgba_unmultiplied(0, 0, 0, 8));
     }
 
     #[test]
     fn chrome_palette_default_matches_native_opacity_profile() {
-        let from_native =
-            ChromePalette::from_opacity_profile(ChromeBridge::default_opacity_profile());
+        let from_native = ChromePalette::from_opacity_profile(default_opacity_profile());
         let from_default = ChromePalette::default();
         assert_eq!(from_native.desktop_bg, from_default.desktop_bg);
         assert_eq!(from_native.window_bg, from_default.window_bg);
@@ -1826,7 +1831,7 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
         assert_eq!(app.session_title, "Lumi-Term");
         assert_eq!(app.rows, MIN_TERM_ROWS);
         assert_eq!(app.cols, MIN_TERM_COLS);
-        assert_eq!(app.chrome.active_tab(), 0);
+        assert_eq!(app.chrome.active_tab(0), 0);
         assert!(
             app.active_tab().is_none(),
             "error app must not expose a terminal tab"

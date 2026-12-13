@@ -1,6 +1,6 @@
 mod agent_status;
 mod app;
-mod chrome_bridge;
+mod chrome;
 mod config;
 mod pty;
 mod render;
