@@ -39,6 +39,32 @@ struct TrafficLightAction {
     maximize: bool,
 }
 
+/// The scrollback search bar. An open bar owns the keyboard only while its
+/// field holds focus, or on the frame it opens before the widget reports
+/// focus.
+#[derive(Default)]
+struct Search {
+    open: bool,
+    query: String,
+    field_focused: bool,
+    grab_focus: bool,
+}
+
+impl Search {
+    fn owns_keys(&self) -> bool {
+        self.open && (self.field_focused || self.grab_focus)
+    }
+
+    fn toggle(&mut self) {
+        self.open = !self.open;
+        self.grab_focus = self.open;
+    }
+
+    fn close(&mut self) {
+        *self = Self::default();
+    }
+}
+
 struct TerminalTab {
     /// Stable across tab closes, unlike the index, so a scan result that is
     /// still in flight can never land on the wrong tab.
@@ -173,10 +199,7 @@ pub struct LumiTermApp {
     session_title: String,
     rows: u16,
     cols: u16,
-    search_open: bool,
-    search_query: String,
-    search_field_focused: bool,
-    search_needs_focus: bool,
+    search: Search,
     config_path: Option<PathBuf>,
     config_mtime: Option<std::time::SystemTime>,
     last_config_poll: std::time::Instant,
@@ -195,10 +218,7 @@ impl LumiTermApp {
             session_title: "Lumi-Term".to_owned(),
             rows: MIN_TERM_ROWS,
             cols: MIN_TERM_COLS,
-            search_open: false,
-            search_query: String::new(),
-            search_field_focused: false,
-            search_needs_focus: false,
+            search: Search::default(),
             config_path: None,
             config_mtime: None,
             last_config_poll: std::time::Instant::now(),
@@ -322,8 +342,7 @@ impl LumiTermApp {
 
         let events = ctx.input(|input| input.events.clone());
         for event in events {
-            let search_owns_keys =
-                self.search_open && (self.search_field_focused || self.search_needs_focus);
+            let search_owns_keys = self.search.owns_keys();
             match event {
                 egui::Event::Copy => {
                     self.copy_visible_text(ctx);
@@ -366,12 +385,7 @@ impl LumiTermApp {
                     ..
                 } => {
                     if key == egui::Key::F && (modifiers.command || modifiers.ctrl) {
-                        self.search_open = !self.search_open;
-                        // TextEdit never grabs focus on its own, and the
-                        // search field decides who owns the keyboard. Without
-                        // this, opening the bar with Cmd+F still sent every
-                        // keystroke to the shell.
-                        self.search_needs_focus = self.search_open;
+                        self.search.toggle();
                         continue;
                     }
                     if key == egui::Key::W && modifiers.command && modifiers.shift {
@@ -749,17 +763,12 @@ impl LumiTermApp {
     /// Runs a scrollback search on the active tab, leaving the view at the
     /// nearest match at or above the current position.
     fn run_search(&mut self) -> Option<usize> {
-        let query = self.search_query.clone();
+        let query = self.search.query.clone();
         let tab = self.active_tab_mut()?;
         tab.search(&query)
     }
 
     fn draw_search_bar(&mut self, ui: &mut egui::Ui) {
-        if !self.search_open {
-            self.search_field_focused = false;
-            return;
-        }
-
         Frame::new()
             .fill(Color32::from_rgba_unmultiplied(24, 26, 30, 240))
             .stroke(Stroke::new(1.0, Color32::from_rgb(60, 64, 70)))
@@ -767,19 +776,20 @@ impl LumiTermApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let response = ui.add(
-                        TextEdit::singleline(&mut self.search_query)
+                        TextEdit::singleline(&mut self.search.query)
                             .hint_text("Search scrollback (Enter)")
                             .desired_width(260.0)
                             .font(TextStyle::Monospace),
                     );
-                    if self.search_needs_focus {
-                        // Memory::request_focus sets the focused widget
-                        // immediately, so has_focus() below is already true
-                        // this frame and ingest_events sees it next frame.
+                    if self.search.grab_focus {
+                        // TextEdit never grabs focus on its own. request_focus
+                        // sets it immediately, so the check below is already
+                        // true this frame and ingest_events sees it next
+                        // frame.
                         response.request_focus();
-                        self.search_needs_focus = false;
+                        self.search.grab_focus = false;
                     }
-                    self.search_field_focused = response.has_focus();
+                    self.search.field_focused = response.has_focus();
 
                     if ui.button("Find").clicked()
                         || ((response.has_focus() || response.lost_focus())
@@ -800,10 +810,7 @@ impl LumiTermApp {
                     if ui.button("Close").clicked()
                         || ui.input(|i| i.key_pressed(egui::Key::Escape))
                     {
-                        self.search_open = false;
-                        self.search_query.clear();
-                        self.search_field_focused = false;
-                        self.search_needs_focus = false;
+                        self.search.close();
                     }
                 });
             });
@@ -865,7 +872,7 @@ impl eframe::App for LumiTermApp {
             .show(ui, |ui| {
                 self.draw_titlebar(ui, palette, &ctx);
                 self.draw_tabbar(ui, palette);
-                if self.search_open {
+                if self.search.open {
                     self.draw_search_bar(ui);
                 }
                 self.draw_agent_sidebar(ui, palette);
