@@ -481,7 +481,6 @@ impl LumiTermApp {
     }
 
     fn draw_tabbar(&mut self, ui: &mut egui::Ui, palette: ChromePalette) {
-        let tab_count = self.tabs.len();
         Frame::new()
             .fill(palette.tabbar_bg)
             .stroke(Stroke::new(1.0, palette.window_border.gamma_multiply(0.6)))
@@ -493,6 +492,8 @@ impl LumiTermApp {
                     }
                     ui.add_space(6.0);
 
+                    // A click above can make a tab, so read the count here.
+                    let tab_count = self.tabs.len();
                     let mut clicked_tab: Option<usize> = None;
                     for (index, tab) in self.tabs.iter().enumerate() {
                         if draw_tab_chip(
