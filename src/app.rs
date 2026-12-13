@@ -1640,12 +1640,12 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
     }
 
     #[test]
-    fn chrome_palette_default_matches_native_opacity_profile() {
-        let from_native = ChromePalette::from_opacity_profile(default_opacity_profile());
+    fn chrome_palette_default_matches_the_default_opacity_profile() {
+        let from_profile = ChromePalette::from_opacity_profile(default_opacity_profile());
         let from_default = ChromePalette::default();
-        assert_eq!(from_native.desktop_bg, from_default.desktop_bg);
-        assert_eq!(from_native.window_bg, from_default.window_bg);
-        assert_eq!(from_native.terminal_bg, from_default.terminal_bg);
+        assert_eq!(from_profile.desktop_bg, from_default.desktop_bg);
+        assert_eq!(from_profile.window_bg, from_default.window_bg);
+        assert_eq!(from_profile.terminal_bg, from_default.terminal_bg);
     }
 
     // ---- span to egui text format ----
