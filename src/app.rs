@@ -71,7 +71,6 @@ struct TerminalTab {
     id: u64,
     title: String,
     session: TerminalSession,
-    snapshot: TerminalSnapshot,
     session_closed: bool,
     agent: AgentStatus,
 }
@@ -85,38 +84,13 @@ impl TerminalTab {
         terminal: &TerminalConfig,
     ) -> Result<Self> {
         let session = TerminalSession::new(rows, cols, terminal)?;
-        let snapshot = session.snapshot();
         Ok(Self {
             id,
             title: title.into(),
             session,
-            snapshot,
             session_closed: false,
             agent: AgentStatus::default(),
         })
-    }
-
-    /// The grid draws `snapshot`, so every view change has to rebuild it.
-    fn refresh(&mut self) {
-        self.snapshot = self.session.snapshot();
-    }
-
-    fn scroll(&mut self, lines: i32) {
-        self.session.scroll_by_lines(lines);
-        self.refresh();
-    }
-
-    fn jump_to_live(&mut self) {
-        self.session.jump_to_live_output();
-        self.refresh();
-    }
-
-    fn search(&mut self, query: &str) -> Option<usize> {
-        let hit = self.session.search_scrollback(query);
-        if hit.is_some() {
-            self.refresh();
-        }
-        hit
     }
 }
 
@@ -327,7 +301,7 @@ impl LumiTermApp {
         if wheel_lines != 0
             && let Some(tab) = self.active_tab_mut()
         {
-            tab.scroll(wheel_lines);
+            tab.session.scroll_by_lines(wheel_lines);
         }
 
         let events = ctx.input(|input| input.events.clone());
@@ -399,19 +373,19 @@ impl LumiTermApp {
 
                     if key == egui::Key::PageUp && modifiers.shift {
                         if let Some(tab) = self.active_tab_mut() {
-                            tab.scroll(10);
+                            tab.session.scroll_by_lines(10);
                         }
                         continue;
                     }
                     if key == egui::Key::PageDown && modifiers.shift {
                         if let Some(tab) = self.active_tab_mut() {
-                            tab.scroll(-10);
+                            tab.session.scroll_by_lines(-10);
                         }
                         continue;
                     }
                     if key == egui::Key::End && modifiers.ctrl {
                         if let Some(tab) = self.active_tab_mut() {
-                            tab.jump_to_live();
+                            tab.session.jump_to_live_output();
                         }
                         continue;
                     }
@@ -430,7 +404,7 @@ impl LumiTermApp {
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
-        tab.jump_to_live();
+        tab.session.jump_to_live_output();
         if let Err(error) = tab.session.write(bytes) {
             self.status_message = Some(format!("input error: {error}"));
         }
@@ -450,9 +424,7 @@ impl LumiTermApp {
             // old grid, so report and carry on rather than bailing out.
             if let Err(error) = tab.session.resize(rows, cols) {
                 self.status_message = Some(format!("resize error: {error}"));
-                continue;
             }
-            tab.refresh();
         }
     }
 
@@ -616,7 +588,7 @@ impl LumiTermApp {
             .show(ui, |ui| {
                 let is_scrollback = self
                     .active_tab()
-                    .is_some_and(|tab| tab.snapshot.scrolled_back);
+                    .is_some_and(|tab| tab.session.snapshot().scrolled_back);
                 if is_scrollback {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         Frame::new()
@@ -646,7 +618,7 @@ impl LumiTermApp {
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                     if let Some(tab) = self.active_tab() {
                         let font_id = egui::FontId::monospace(self.config.terminal.font_size);
-                        for row in &tab.snapshot.rows {
+                        for row in &tab.session.snapshot().rows {
                             let mut layout_job = egui::text::LayoutJob::default();
                             for span in row {
                                 append_span(&mut layout_job, span, &font_id, theme_fg, theme_bg);
@@ -742,7 +714,7 @@ impl LumiTermApp {
     fn run_search(&mut self) -> Option<usize> {
         let query = self.search.query.clone();
         let tab = self.active_tab_mut()?;
-        tab.search(&query)
+        tab.session.search_scrollback(&query)
     }
 
     fn draw_search_bar(&mut self, ui: &mut egui::Ui) {
@@ -793,7 +765,7 @@ impl LumiTermApp {
 
     fn copy_visible_text(&self, ctx: &egui::Context) {
         if let Some(tab) = self.active_tab() {
-            let text = snapshot_to_plain_text(&tab.snapshot);
+            let text = snapshot_to_plain_text(tab.session.snapshot());
             ctx.copy_text(text);
         }
     }
@@ -816,7 +788,7 @@ impl eframe::App for LumiTermApp {
                 continue;
             }
             if has_updates {
-                tab.refresh();
+                tab.session.refresh();
                 ctx.request_repaint();
             }
             if tab.session.is_closed() && !tab.session_closed {
@@ -1741,9 +1713,9 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
     fn poll_until(tab: &mut TerminalTab, deadline: std::time::Instant, needle: &str) -> bool {
         while std::time::Instant::now() < deadline {
             tab.session.poll_output();
-            let text = snapshot_to_plain_text(&tab.session.snapshot());
+            tab.session.refresh();
+            let text = snapshot_to_plain_text(tab.session.snapshot());
             if text.contains(needle) {
-                tab.refresh();
                 return true;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1762,17 +1734,17 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
             poll_until(&mut tab, deadline, "line-40"),
             "cat should echo all forty lines back through the PTY"
         );
-        assert!(!tab.snapshot.scrolled_back);
+        assert!(!tab.session.snapshot().scrolled_back);
 
-        let live = snapshot_to_plain_text(&tab.snapshot);
-        tab.scroll(5);
+        let live = snapshot_to_plain_text(tab.session.snapshot());
+        tab.session.scroll_by_lines(5);
 
         assert!(
-            tab.snapshot.scrolled_back,
+            tab.session.snapshot().scrolled_back,
             "five lines back is scrollback, not the live screen"
         );
         assert_ne!(
-            snapshot_to_plain_text(&tab.snapshot),
+            snapshot_to_plain_text(tab.session.snapshot()),
             live,
             "scrolling must rebuild the snapshot the grid draws"
         );

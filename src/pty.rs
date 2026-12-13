@@ -49,6 +49,7 @@ pub struct TerminalSession {
     child: Option<Box<dyn portable_pty::Child + Send>>,
     closed: bool,
     last_output: Instant,
+    snapshot: TerminalSnapshot,
 }
 
 impl TerminalSession {
@@ -113,14 +114,17 @@ impl TerminalSession {
             })
             .context("starting PTY reader thread")?;
 
+        let parser = Parser::new(nonzero(rows), nonzero(cols), config.scrollback);
+        let snapshot = screen_to_snapshot(&parser);
         Ok(Self {
-            parser: Parser::new(nonzero(rows), nonzero(cols), config.scrollback),
+            parser,
             master: pty_pair.master,
             writer,
             output_rx,
             child: Some(child),
             closed: false,
             last_output: Instant::now(),
+            snapshot,
         })
     }
 
@@ -198,22 +202,35 @@ impl TerminalSession {
         self.parser
             .screen_mut()
             .set_size(nonzero(rows), nonzero(cols));
+        self.refresh();
         Ok(())
+    }
+
+    /// Rebuilds the view the app draws. Called after any mutation of the
+    /// parser, and after poll_output on the tab that is on screen.
+    pub fn refresh(&mut self) {
+        self.snapshot = screen_to_snapshot(&self.parser);
     }
 
     pub fn scroll_by_lines(&mut self, delta_lines: i32) {
         scroll_parser_by_lines(&mut self.parser, delta_lines);
+        self.refresh();
     }
 
     pub fn jump_to_live_output(&mut self) {
         self.parser.screen_mut().set_scrollback(0);
+        self.refresh();
     }
 
     /// Scrolls back to the nearest line containing `query` (case-insensitive),
     /// leaving it on screen; returns its scrollback offset, or None (position
     /// restored) when nothing matches.
     pub fn search_scrollback(&mut self, query: &str) -> Option<usize> {
-        search_parser_scrollback(&mut self.parser, query)
+        let hit = search_parser_scrollback(&mut self.parser, query);
+        if hit.is_some() {
+            self.refresh();
+        }
+        hit
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
@@ -222,8 +239,8 @@ impl TerminalSession {
         Ok(())
     }
 
-    pub fn snapshot(&self) -> TerminalSnapshot {
-        screen_to_snapshot(&self.parser)
+    pub fn snapshot(&self) -> &TerminalSnapshot {
+        &self.snapshot
     }
 
     /// The shell's OS pid, which the agent scan walks downwards from.
