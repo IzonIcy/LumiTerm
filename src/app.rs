@@ -320,8 +320,8 @@ impl LumiTermApp {
         // hoisted out of the loop: egui delivers everything accumulated since
         // the last frame in one batch, so a Cmd+F and a keypress arriving
         // together would otherwise send that key to the shell. The
-        // `needs_focus` term covers the frame the bar opens, before the
-        // widget reports focus.
+        // `grab_focus` term covers the frame the bar opens, before the widget
+        // reports focus.
         let scroll_delta = ctx.input(|input| input.smooth_scroll_delta.y);
         let wheel_lines = (scroll_delta / self.config.terminal.font_size.max(1.0)).round() as i32;
         if wheel_lines != 0
@@ -806,8 +806,15 @@ impl eframe::App for LumiTermApp {
         self.poll_config_reload();
         self.poll_agents();
 
-        if let Some(tab) = self.active_tab_mut() {
+        // Every tab drains its PTY, or an output-heavy job in a hidden tab
+        // buffers unbounded bytes in its channel. Only the active tab rebuilds
+        // the snapshot the grid draws; the rest catch up when focused.
+        let active = self.chrome.active_tab(self.tabs.len());
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
             let has_updates = tab.session.poll_output();
+            if index != active {
+                continue;
+            }
             if has_updates {
                 tab.refresh();
                 ctx.request_repaint();
@@ -815,16 +822,6 @@ impl eframe::App for LumiTermApp {
             if tab.session.is_closed() && !tab.session_closed {
                 tab.session_closed = true;
                 self.status_message = Some("Session ended. Restart to continue.".to_owned());
-            }
-        }
-
-        // Background tabs must keep draining their PTYs or an output-heavy
-        // job in a hidden tab buffers unbounded bytes in the channel. Their
-        // snapshots stay stale until focused, which is the documented trade.
-        let active = self.chrome.active_tab(self.tabs.len());
-        for (index, tab) in self.tabs.iter_mut().enumerate() {
-            if index != active {
-                tab.session.poll_output();
             }
         }
 
