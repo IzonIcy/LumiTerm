@@ -107,10 +107,9 @@ src/
 ## What it does not do yet
 
 - It is not xterm-complete. Common sequences work, uncommon ones do not, and it is not a drop-in replacement for xterm.
-- No split panes. The split button in the title bar answers "Split panes are not available yet."
+- No split panes.
 - No mouse. Nothing reads mouse events, so there is no drag-to-select and no mouse reporting for full-screen programs. Copy takes the whole visible screen.
 - No clickable links. URLs on screen are just text.
-- The menu button is a placeholder. It answers "Main menu actions coming soon."
 - The theme section sets only background and foreground. You cannot restyle the 16 ANSI colors.
 
 ## Build and test

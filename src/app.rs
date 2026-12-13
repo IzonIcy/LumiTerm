@@ -32,11 +32,11 @@ struct ChromePalette {
     shadow: Color32,
 }
 
-#[derive(Clone, Copy, Default)]
-struct TrafficLightAction {
-    close: bool,
-    minimize: bool,
-    maximize: bool,
+#[derive(Clone, Copy)]
+enum TrafficLight {
+    Close,
+    Minimize,
+    Maximize,
 }
 
 /// The scrollback search bar. An open bar owns the keyboard only while its
@@ -314,16 +314,6 @@ impl LumiTermApp {
         }
     }
 
-    fn select_next_tab(&mut self) {
-        let tab_count = self.tabs.len();
-        self.chrome.next_tab(tab_count);
-    }
-
-    fn select_previous_tab(&mut self) {
-        let tab_count = self.tabs.len();
-        self.chrome.previous_tab(tab_count);
-    }
-
     fn ingest_events(&mut self, ctx: &egui::Context) {
         // While the search field is focused, keystrokes belong to it; don't
         // also forward them to the PTY. Recomputed per event rather than
@@ -481,24 +471,23 @@ impl LumiTermApp {
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let traffic = draw_traffic_lights(ui);
-                    if traffic.close {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if traffic.minimize {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                    }
-                    if traffic.maximize {
-                        let maximized = self.chrome.toggle_maximized();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(maximized));
+                    match draw_traffic_lights(ui) {
+                        Some(TrafficLight::Close) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Some(TrafficLight::Minimize) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        Some(TrafficLight::Maximize) => {
+                            let maximized = self.chrome.toggle_maximized();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(maximized));
+                        }
+                        None => {}
                     }
 
                     ui.add_space(8.0);
                     if draw_icon_button(ui, "+", palette) {
                         self.create_tab("Shell");
-                    }
-                    if draw_icon_button(ui, "⇱", palette) {
-                        self.status_message = Some("Split panes are not available yet.".to_owned());
                     }
                     ui.add_space(8.0);
                     ui.label(
@@ -509,11 +498,8 @@ impl LumiTermApp {
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if draw_icon_button(ui, "≡", palette) {
-                            self.status_message = Some("Main menu actions coming soon.".to_owned());
-                        }
                         if draw_icon_button(ui, "▦", palette) {
-                            self.select_next_tab();
+                            self.chrome.next_tab(self.tabs.len());
                         }
                         if draw_icon_button(ui, "▤", palette) {
                             self.agent_sidebar_open = !self.agent_sidebar_open;
@@ -562,11 +548,8 @@ impl LumiTermApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if draw_icon_button(ui, "⋯", palette) {
-                            self.status_message = Some("Tab context menu coming soon.".to_owned());
-                        }
                         if draw_icon_button(ui, "▣", palette) {
-                            self.select_previous_tab();
+                            self.chrome.previous_tab(self.tabs.len());
                         }
                     });
                 });
@@ -1016,20 +999,20 @@ fn draw_icon_button(ui: &mut egui::Ui, icon: &str, palette: ChromePalette) -> bo
     .clicked()
 }
 
-fn draw_traffic_lights(ui: &mut egui::Ui) -> TrafficLightAction {
-    let mut actions = TrafficLightAction::default();
+fn draw_traffic_lights(ui: &mut egui::Ui) -> Option<TrafficLight> {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 14.0), Sense::hover());
     let y = rect.center().y;
     let radius = 5.0;
     let spacing = 14.0;
     let start_x = rect.left() + radius + 1.0;
-    let colors = [
-        Color32::from_rgb(255, 95, 87),
-        Color32::from_rgb(255, 189, 46),
-        Color32::from_rgb(41, 203, 65),
+    let lights = [
+        (Color32::from_rgb(255, 95, 87), TrafficLight::Close),
+        (Color32::from_rgb(255, 189, 46), TrafficLight::Minimize),
+        (Color32::from_rgb(41, 203, 65), TrafficLight::Maximize),
     ];
+    let mut clicked = None;
 
-    for (index, color) in colors.into_iter().enumerate() {
+    for (index, (color, action)) in lights.into_iter().enumerate() {
         let x = start_x + (index as f32 * spacing);
         let center = egui::pos2(x, y);
         let hitbox = egui::Rect::from_center_size(center, egui::vec2(12.0, 12.0));
@@ -1046,16 +1029,11 @@ fn draw_traffic_lights(ui: &mut egui::Ui) -> TrafficLightAction {
         ui.painter().circle_filled(center, radius, paint_color);
 
         if response.clicked() {
-            match index {
-                0 => actions.close = true,
-                1 => actions.minimize = true,
-                2 => actions.maximize = true,
-                _ => {}
-            }
+            clicked = Some(action);
         }
     }
 
-    actions
+    clicked
 }
 
 fn map_key_to_bytes(key: egui::Key, modifiers: egui::Modifiers) -> Option<Vec<u8>> {
