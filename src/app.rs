@@ -186,6 +186,12 @@ impl LumiTermApp {
             agent: AgentStatus::default(),
         }];
 
+        // Seed the mtime from the file the startup load just read. Without it
+        // the first poll sees "changed" and reports a reload the user did not
+        // make.
+        let config_path = AppConfig::path().ok();
+        let config_mtime = config_path.as_deref().and_then(current_config_mtime);
+
         Ok(Self {
             config,
             tabs,
@@ -198,8 +204,8 @@ impl LumiTermApp {
             search_query: String::new(),
             search_field_focused: false,
             search_needs_focus: false,
-            config_path: AppConfig::path().ok(),
-            config_mtime: None,
+            config_path,
+            config_mtime,
             last_config_poll: std::time::Instant::now(),
             agent_monitor: AgentMonitor::new(),
             agent_sidebar_open: true,
