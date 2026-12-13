@@ -452,7 +452,7 @@ impl LumiTermApp {
                 self.status_message = Some(format!("resize error: {error}"));
                 continue;
             }
-            tab.snapshot = tab.session.snapshot();
+            tab.refresh();
         }
     }
 
