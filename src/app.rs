@@ -228,8 +228,6 @@ impl LumiTermApp {
     pub fn error(title: String, message: String) -> Self {
         let mut config = AppConfig::default();
         config.window.title = title;
-        config.window.width = 900.0;
-        config.window.height = 520.0;
         Self::blank(config, Some(message))
     }
 
@@ -457,7 +455,7 @@ impl LumiTermApp {
 
                     ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Lumi-Term")
+                        RichText::new(&self.config.window.title)
                             .size(14.2)
                             .strong()
                             .color(palette.text_primary),
@@ -499,7 +497,7 @@ impl LumiTermApp {
                     for (index, tab) in self.tabs.iter().enumerate() {
                         if draw_tab_chip(
                             ui,
-                            &(index + 1).to_string(),
+                            index,
                             &tab.title,
                             index == self.chrome.active_tab(tab_count),
                             palette,
@@ -842,7 +840,7 @@ impl eframe::App for LumiTermApp {
 
 fn draw_tab_chip(
     ui: &mut egui::Ui,
-    index: &str,
+    index: usize,
     title: &str,
     active: bool,
     palette: ChromePalette,
@@ -859,7 +857,7 @@ fn draw_tab_chip(
         Color32::from_rgba_unmultiplied(40, 45, 60, 82)
     };
 
-    let text = format!("#{index}  {title}");
+    let text = format!("#{}  {title}", index + 1);
     ui.add(
         Button::new(RichText::new(text).size(12.6).strong().color(if active {
             palette.text_primary
