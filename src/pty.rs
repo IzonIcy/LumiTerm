@@ -50,6 +50,8 @@ pub struct TerminalSession {
     closed: bool,
     last_output: Instant,
     snapshot: TerminalSnapshot,
+    /// True when output was parsed after the last snapshot rebuild.
+    stale: bool,
 }
 
 impl TerminalSession {
@@ -125,20 +127,20 @@ impl TerminalSession {
             closed: false,
             last_output: Instant::now(),
             snapshot,
+            stale: false,
         })
     }
 
-    pub fn poll_output(&mut self) -> bool {
-        let mut has_updates = false;
+    pub fn poll_output(&mut self) {
         while let Ok(bytes) = self.output_rx.try_recv() {
             if bytes.is_empty() {
                 self.closed = true;
-                has_updates = true;
+                self.stale = true;
                 break;
             }
             self.parser.process(&bytes);
             self.last_output = Instant::now();
-            has_updates = true;
+            self.stale = true;
         }
         if self.closed && self.child.is_some() {
             // Without this wait the shell's PID lingers as a zombie for the
@@ -146,7 +148,6 @@ impl TerminalSession {
             // throwaway thread.
             self.kill_and_reap();
         }
-        has_updates
     }
 
     /// Kills the child shell and reaps it, so the PID never lingers as a
@@ -210,6 +211,13 @@ impl TerminalSession {
     /// parser, and after poll_output on the tab that is on screen.
     pub fn refresh(&mut self) {
         self.snapshot = screen_to_snapshot(&self.parser);
+        self.stale = false;
+    }
+
+    /// True when output has been parsed since the last snapshot rebuild. A
+    /// hidden tab stays stale until it is focused and rebuilt.
+    pub fn is_stale(&self) -> bool {
+        self.stale
     }
 
     pub fn scroll_by_lines(&mut self, delta_lines: i32) {

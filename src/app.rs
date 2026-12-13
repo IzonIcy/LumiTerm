@@ -781,11 +781,11 @@ impl eframe::App for LumiTermApp {
         // the snapshot the grid draws; the rest catch up when focused.
         let active = self.chrome.active_tab(self.tabs.len());
         for (index, tab) in self.tabs.iter_mut().enumerate() {
-            let has_updates = tab.session.poll_output();
+            tab.session.poll_output();
             if index != active {
                 continue;
             }
-            if has_updates {
+            if tab.session.is_stale() {
                 tab.session.refresh();
                 ctx.request_repaint();
             }
@@ -1696,6 +1696,32 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
             std::thread::sleep(Duration::from_millis(10));
         }
         false
+    }
+
+    #[test]
+    fn parsed_output_marks_the_view_stale_until_it_is_rebuilt() {
+        let mut tab = cat_tab(10, 40);
+        assert!(!tab.session.is_stale());
+
+        tab.session.write(b"fresh").expect("write to cat");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !tab.session.is_stale() {
+            tab.session.poll_output();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            tab.session.is_stale(),
+            "parsed output should mark the view stale"
+        );
+        assert!(
+            !snapshot_to_plain_text(tab.session.snapshot()).contains("fresh"),
+            "the stale snapshot is the old view, not the new output"
+        );
+
+        tab.session.refresh();
+        assert!(!tab.session.is_stale());
+        assert!(snapshot_to_plain_text(tab.session.snapshot()).contains("fresh"));
     }
 
     #[test]
