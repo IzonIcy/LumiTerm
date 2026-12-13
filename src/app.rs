@@ -335,7 +335,11 @@ impl LumiTermApp {
             let search_owns_keys = self.search.owns_keys();
             match event {
                 egui::Event::Copy => {
-                    self.copy_visible_text(ctx);
+                    // With the search field focused, the platform copy belongs
+                    // to the text in it, not to the screen behind it.
+                    if !search_owns_keys {
+                        self.copy_visible_text(ctx);
+                    }
                 }
                 egui::Event::Text(text) => {
                     if search_owns_keys {
@@ -375,6 +379,15 @@ impl LumiTermApp {
                         self.create_tab("Shell");
                         continue;
                     }
+                    if key == egui::Key::C
+                        && modifiers.shift
+                        && (modifiers.command || modifiers.ctrl)
+                    {
+                        // Screen copy is an app chord, so it works even while
+                        // the search field has the keyboard.
+                        self.copy_visible_text(ctx);
+                        continue;
+                    }
 
                     if search_owns_keys {
                         continue;
@@ -398,14 +411,6 @@ impl LumiTermApp {
                         }
                         continue;
                     }
-                    if key == egui::Key::C
-                        && modifiers.shift
-                        && (modifiers.command || modifiers.ctrl)
-                    {
-                        self.copy_visible_text(ctx);
-                        continue;
-                    }
-
                     if let Some(bytes) = map_key_to_bytes(key, modifiers) {
                         self.write_active(&bytes);
                     }
