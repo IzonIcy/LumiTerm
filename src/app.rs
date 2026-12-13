@@ -1,7 +1,7 @@
 use crate::{
     agent_status::{AgentMonitor, AgentState, AgentStatus, WatchTarget, post_notification},
     chrome::{ChromeState, OpacityProfile, default_opacity_profile},
-    config::AppConfig,
+    config::{AppConfig, TerminalConfig},
     pty::{TerminalSession, TerminalSnapshot},
     render::{
         MIN_TERM_COLS, MIN_TERM_ROWS, append_span, cell_metrics_from_context, estimate_grid_size,
@@ -52,6 +52,26 @@ struct TerminalTab {
 }
 
 impl TerminalTab {
+    fn spawn(
+        id: u64,
+        title: impl Into<String>,
+        rows: u16,
+        cols: u16,
+        terminal: &TerminalConfig,
+    ) -> Result<Self> {
+        let session = TerminalSession::new(rows, cols, terminal)?;
+        let snapshot = session.snapshot();
+        Ok(Self {
+            id,
+            title: title.into(),
+            follow_output: true,
+            session,
+            snapshot,
+            session_closed: false,
+            agent: AgentStatus::default(),
+        })
+    }
+
     /// The grid draws `snapshot`, so every view change has to rebuild it.
     fn refresh(&mut self) {
         self.snapshot = self.session.snapshot();
@@ -168,68 +188,12 @@ pub struct LumiTermApp {
 }
 
 impl LumiTermApp {
-    pub fn new(config: AppConfig) -> Result<Self> {
-        let (rows, cols) = estimate_grid_size(
-            config.window.width,
-            config.window.height,
-            fallback_cell_metrics(config.terminal.font_size),
-        );
-
-        let first_session = TerminalSession::new(rows, cols, &config.terminal)
-            .context("creating initial terminal session")?;
-        let first_snapshot = first_session.snapshot();
-        let tabs = vec![TerminalTab {
-            id: 1,
-            title: "Shell 1".to_owned(),
-            follow_output: true,
-            session: first_session,
-            snapshot: first_snapshot,
-            session_closed: false,
-            agent: AgentStatus::default(),
-        }];
-
-        // Seed the mtime from the file the startup load just read. Without it
-        // the first poll sees "changed" and reports a reload the user did not
-        // make.
-        let config_path = AppConfig::path().ok();
-        let config_mtime = config_path.as_deref().and_then(current_config_mtime);
-
-        Ok(Self {
-            config,
-            tabs,
-            chrome: ChromeState::new(),
-            status_message: None,
-            session_title: format_session_title(),
-            rows,
-            cols,
-            search_open: false,
-            search_query: String::new(),
-            search_field_focused: false,
-            search_needs_focus: false,
-            config_path,
-            config_mtime,
-            last_config_poll: std::time::Instant::now(),
-            agent_monitor: AgentMonitor::new(),
-            agent_sidebar_open: true,
-            next_tab_id: 2,
-        })
-    }
-
-    pub fn error(title: String, message: String) -> Self {
-        let config = AppConfig {
-            window: crate::config::WindowConfig {
-                title,
-                width: 900.0,
-                height: 520.0,
-            },
-            ..AppConfig::default()
-        };
-
+    fn blank(config: AppConfig, status_message: Option<String>) -> Self {
         Self {
             config,
             tabs: Vec::new(),
             chrome: ChromeState::new(),
-            status_message: Some(message),
+            status_message,
             session_title: "Lumi-Term".to_owned(),
             rows: MIN_TERM_ROWS,
             cols: MIN_TERM_COLS,
@@ -246,6 +210,37 @@ impl LumiTermApp {
         }
     }
 
+    pub fn new(config: AppConfig) -> Result<Self> {
+        let (rows, cols) = estimate_grid_size(
+            config.window.width,
+            config.window.height,
+            fallback_cell_metrics(config.terminal.font_size),
+        );
+        let first_tab = TerminalTab::spawn(1, "Shell 1", rows, cols, &config.terminal)
+            .context("creating initial terminal session")?;
+
+        let mut app = Self::blank(config, None);
+        app.rows = rows;
+        app.cols = cols;
+        app.session_title = format_session_title();
+        app.next_tab_id = 2;
+        app.tabs.push(first_tab);
+        // Seed the mtime from the file the startup load just read. Without it
+        // the first poll sees "changed" and reports a reload the user did not
+        // make.
+        app.config_path = AppConfig::path().ok();
+        app.config_mtime = app.config_path.as_deref().and_then(current_config_mtime);
+        Ok(app)
+    }
+
+    pub fn error(title: String, message: String) -> Self {
+        let mut config = AppConfig::default();
+        config.window.title = title;
+        config.window.width = 900.0;
+        config.window.height = 520.0;
+        Self::blank(config, Some(message))
+    }
+
     fn active_tab(&self) -> Option<&TerminalTab> {
         self.tabs.get(self.chrome.active_tab(self.tabs.len()))
     }
@@ -258,7 +253,7 @@ impl LumiTermApp {
     fn create_tab(&mut self, title: impl Into<String>) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        match self.build_tab(title, id) {
+        match TerminalTab::spawn(id, title, self.rows, self.cols, &self.config.terminal) {
             Ok(tab) => {
                 self.tabs.push(tab);
                 self.chrome
@@ -283,39 +278,20 @@ impl LumiTermApp {
         self.chrome.set_active_tab(next, self.tabs.len());
     }
 
-    fn build_tab(&self, title: impl Into<String>, id: u64) -> Result<TerminalTab> {
-        let session = TerminalSession::new(self.rows, self.cols, &self.config.terminal)
-            .context("creating terminal session")?;
-        let snapshot = session.snapshot();
-        Ok(TerminalTab {
-            id,
-            title: title.into(),
-            follow_output: true,
-            session,
-            snapshot,
-            session_closed: false,
-            agent: AgentStatus::default(),
-        })
-    }
-
     fn restart_active_tab(&mut self) {
         let active = self.chrome.active_tab(self.tabs.len());
-        if let Some(tab) = self.tabs.get_mut(active) {
-            match TerminalSession::new(self.rows, self.cols, &self.config.terminal) {
-                Ok(session) => {
-                    let snapshot = session.snapshot();
-                    tab.session = session;
-                    tab.snapshot = snapshot;
-                    tab.follow_output = true;
-                    tab.session_closed = false;
-                    // The old shell and anything under it are gone, so the
-                    // status starts over rather than reporting a stale exit.
-                    tab.agent = AgentStatus::default();
-                    self.status_message = None;
-                }
-                Err(error) => {
-                    self.status_message = Some(format!("restart failed: {error}"));
-                }
+        let Some((id, title)) = self.tabs.get(active).map(|tab| (tab.id, tab.title.clone())) else {
+            return;
+        };
+        // A fresh tab starts every field over, including the agent status:
+        // the old shell and anything under it are gone.
+        match TerminalTab::spawn(id, title, self.rows, self.cols, &self.config.terminal) {
+            Ok(tab) => {
+                self.tabs[active] = tab;
+                self.status_message = None;
+            }
+            Err(error) => {
+                self.status_message = Some(format!("restart failed: {error}"));
             }
         }
     }
@@ -1769,17 +1745,7 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
             working_directory: Some(std::env::temp_dir()),
             ..AppConfig::default().terminal
         };
-        let session = TerminalSession::new(rows, cols, &terminal).expect("spawn cat");
-        let snapshot = session.snapshot();
-        TerminalTab {
-            id: 1,
-            title: "cat".to_owned(),
-            follow_output: true,
-            session,
-            snapshot,
-            session_closed: false,
-            agent: AgentStatus::default(),
-        }
+        TerminalTab::spawn(1, "cat", rows, cols, &terminal).expect("spawn cat")
     }
 
     fn poll_until(tab: &mut TerminalTab, deadline: std::time::Instant, needle: &str) -> bool {
