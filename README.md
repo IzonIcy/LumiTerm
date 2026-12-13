@@ -99,6 +99,7 @@ src/
 ├── main.rs           # eframe entry point, config load, viewport setup
 ├── app.rs            # app state, tabs, key encoding, grid and chrome drawing, config hot-reload
 ├── pty.rs            # PTY spawn, VT parsing, screen snapshots, scrollback search
+├── render.rs         # cell metrics, xterm palette resolution, styled-span formatting
 ├── agent_status.rs   # process-tree scan, agent matching, per-tab state
 ├── config.rs         # TOML load-or-create, defaults
 └── chrome.rs         # active tab, window maximize, chrome alpha values
