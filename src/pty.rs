@@ -37,7 +37,8 @@ pub struct StyledSpan {
 #[derive(Clone, Debug)]
 pub struct TerminalSnapshot {
     pub rows: Vec<Vec<StyledSpan>>,
-    pub at_scrollback_top: bool,
+    /// True when the view sits above the live screen.
+    pub scrolled_back: bool,
 }
 
 pub struct TerminalSession {
@@ -48,6 +49,9 @@ pub struct TerminalSession {
     child: Option<Box<dyn portable_pty::Child + Send>>,
     closed: bool,
     last_output: Instant,
+    snapshot: TerminalSnapshot,
+    /// True when output was parsed after the last snapshot rebuild.
+    stale: bool,
 }
 
 impl TerminalSession {
@@ -83,13 +87,7 @@ impl TerminalSession {
             .master
             .try_clone_reader()
             .context("cloning PTY reader")?;
-        let mut writer = pty_pair.master.take_writer().context("taking PTY writer")?;
-
-        // Enable bracketed paste mode (ESC[?2004h) so pasted text is wrapped
-        // with ESC[200~ ... ESC[201~. This lets the shell distinguish pasted
-        // input from typed input. Best-effort; some shells may not support it.
-        let _ = writer.write_all(b"\x1b[?2004h");
-        let _ = writer.flush();
+        let writer = pty_pair.master.take_writer().context("taking PTY writer")?;
 
         let (output_tx, output_rx) = mpsc::channel();
 
@@ -118,28 +116,31 @@ impl TerminalSession {
             })
             .context("starting PTY reader thread")?;
 
+        let parser = Parser::new(nonzero(rows), nonzero(cols), config.scrollback);
+        let snapshot = screen_to_snapshot(&parser);
         Ok(Self {
-            parser: Parser::new(nonzero(rows), nonzero(cols), config.scrollback),
+            parser,
             master: pty_pair.master,
             writer,
             output_rx,
             child: Some(child),
             closed: false,
             last_output: Instant::now(),
+            snapshot,
+            stale: false,
         })
     }
 
-    pub fn poll_output(&mut self) -> bool {
-        let mut has_updates = false;
+    pub fn poll_output(&mut self) {
         while let Ok(bytes) = self.output_rx.try_recv() {
             if bytes.is_empty() {
                 self.closed = true;
-                has_updates = true;
+                self.stale = true;
                 break;
             }
             self.parser.process(&bytes);
             self.last_output = Instant::now();
-            has_updates = true;
+            self.stale = true;
         }
         if self.closed && self.child.is_some() {
             // Without this wait the shell's PID lingers as a zombie for the
@@ -147,7 +148,6 @@ impl TerminalSession {
             // throwaway thread.
             self.kill_and_reap();
         }
-        has_updates
     }
 
     /// Kills the child shell and reaps it, so the PID never lingers as a
@@ -176,11 +176,14 @@ impl TerminalSession {
     /// Kills the shell and waits for it. Called when a tab is closed while
     /// its session is still running.
     pub fn shutdown(&mut self) {
-        // Disable bracketed paste mode (ESC[?2004l) on clean shutdown.
-        let _ = self.writer.write_all(b"\x1b[?2004l");
-        let _ = self.writer.flush();
-
         self.kill_and_reap();
+    }
+
+    /// True when the program in the shell has turned on bracketed paste
+    /// (DECSET 2004). The terminal only wraps pastes when the far end asked
+    /// for the markers.
+    pub fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -200,42 +203,52 @@ impl TerminalSession {
         self.parser
             .screen_mut()
             .set_size(nonzero(rows), nonzero(cols));
+        self.refresh();
         Ok(())
+    }
+
+    /// Rebuilds the view the app draws. Called after any mutation of the
+    /// parser, and after poll_output on the tab that is on screen.
+    pub fn refresh(&mut self) {
+        self.snapshot = screen_to_snapshot(&self.parser);
+        self.stale = false;
+    }
+
+    /// True when output has been parsed since the last snapshot rebuild. A
+    /// hidden tab stays stale until it is focused and rebuilt.
+    pub fn is_stale(&self) -> bool {
+        self.stale
     }
 
     pub fn scroll_by_lines(&mut self, delta_lines: i32) {
         scroll_parser_by_lines(&mut self.parser, delta_lines);
+        self.refresh();
     }
 
     pub fn jump_to_live_output(&mut self) {
         self.parser.screen_mut().set_scrollback(0);
+        self.refresh();
     }
 
     /// Scrolls back to the nearest line containing `query` (case-insensitive),
     /// leaving it on screen; returns its scrollback offset, or None (position
     /// restored) when nothing matches.
     pub fn search_scrollback(&mut self, query: &str) -> Option<usize> {
-        search_parser_scrollback(&mut self.parser, query)
+        let hit = search_parser_scrollback(&mut self.parser, query);
+        if hit.is_some() {
+            self.refresh();
+        }
+        hit
     }
 
-    pub fn send_text(&mut self, text: &str) -> Result<()> {
-        self.writer
-            .write_all(text.as_bytes())
-            .context("writing text to PTY")?;
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.writer.write_all(bytes).context("writing to PTY")?;
         self.writer.flush().context("flushing PTY writer")?;
         Ok(())
     }
 
-    pub fn send_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.writer
-            .write_all(bytes)
-            .context("writing key sequence")?;
-        self.writer.flush().context("flushing PTY writer")?;
-        Ok(())
-    }
-
-    pub fn snapshot(&self) -> TerminalSnapshot {
-        screen_to_snapshot(&self.parser)
+    pub fn snapshot(&self) -> &TerminalSnapshot {
+        &self.snapshot
     }
 
     /// The shell's OS pid, which the agent scan walks downwards from.
@@ -389,7 +402,6 @@ pub fn screen_to_snapshot(parser: &Parser) -> TerminalSnapshot {
 
     for row in 0..rows {
         let mut spans = Vec::<StyledSpan>::new();
-        let mut current_span: Option<StyledSpan> = None;
 
         for col in 0..cols {
             let mut style = CellStyle {
@@ -425,20 +437,10 @@ pub fn screen_to_snapshot(parser: &Parser) -> TerminalSnapshot {
                 style.inverse = !style.inverse;
             }
 
-            match current_span.as_mut() {
+            match spans.last_mut() {
                 Some(span) if span.style == style => span.text.push_str(&text),
-                Some(_) => {
-                    if let Some(span) = current_span.take() {
-                        spans.push(span);
-                    }
-                    current_span = Some(StyledSpan { text, style });
-                }
-                None => current_span = Some(StyledSpan { text, style }),
+                _ => spans.push(StyledSpan { text, style }),
             }
-        }
-
-        if let Some(span) = current_span {
-            spans.push(span);
         }
 
         styled_rows.push(spans);
@@ -446,7 +448,7 @@ pub fn screen_to_snapshot(parser: &Parser) -> TerminalSnapshot {
 
     TerminalSnapshot {
         rows: styled_rows,
-        at_scrollback_top: screen.scrollback() > 0,
+        scrolled_back: screen.scrollback() > 0,
     }
 }
 
@@ -497,7 +499,7 @@ mod tests {
         );
         assert_eq!(snapshot.rows[0][0].style.fg, Color::Default);
         assert!(!snapshot.rows[0][0].style.bold);
-        assert!(!snapshot.at_scrollback_top);
+        assert!(!snapshot.scrolled_back);
     }
 
     #[test]
@@ -544,7 +546,7 @@ mod tests {
         parser.screen_mut().set_scrollback(1);
         let snapshot = screen_to_snapshot(&parser);
 
-        assert!(snapshot.at_scrollback_top);
+        assert!(snapshot.scrolled_back);
         assert!(
             snapshot
                 .rows

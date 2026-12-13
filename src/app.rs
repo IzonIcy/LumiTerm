@@ -1,7 +1,7 @@
 use crate::{
     agent_status::{AgentMonitor, AgentState, AgentStatus, WatchTarget, post_notification},
-    chrome_bridge::{ChromeBridge, OpacityProfile},
-    config::AppConfig,
+    chrome::{ChromeState, OpacityProfile, default_opacity_profile},
+    config::{AppConfig, TerminalConfig},
     pty::{TerminalSession, TerminalSnapshot},
     render::{
         MIN_TERM_COLS, MIN_TERM_ROWS, append_span, cell_metrics_from_context, estimate_grid_size,
@@ -29,13 +29,40 @@ struct ChromePalette {
     terminal_border: Color32,
     text_primary: Color32,
     text_muted: Color32,
+    shadow: Color32,
 }
 
-#[derive(Clone, Copy, Default)]
-struct TrafficLightAction {
-    close: bool,
-    minimize: bool,
-    maximize: bool,
+#[derive(Clone, Copy)]
+enum TrafficLight {
+    Close,
+    Minimize,
+    Maximize,
+}
+
+/// The scrollback search bar. An open bar owns the keyboard only while its
+/// field holds focus, or on the frame it opens before the widget reports
+/// focus.
+#[derive(Default)]
+struct Search {
+    open: bool,
+    query: String,
+    field_focused: bool,
+    grab_focus: bool,
+}
+
+impl Search {
+    fn owns_keys(&self) -> bool {
+        self.open && (self.field_focused || self.grab_focus)
+    }
+
+    fn toggle(&mut self) {
+        self.open = !self.open;
+        self.grab_focus = self.open;
+    }
+
+    fn close(&mut self) {
+        *self = Self::default();
+    }
 }
 
 struct TerminalTab {
@@ -43,11 +70,28 @@ struct TerminalTab {
     /// still in flight can never land on the wrong tab.
     id: u64,
     title: String,
-    follow_output: bool,
     session: TerminalSession,
-    snapshot: TerminalSnapshot,
     session_closed: bool,
     agent: AgentStatus,
+}
+
+impl TerminalTab {
+    fn spawn(
+        id: u64,
+        title: impl Into<String>,
+        rows: u16,
+        cols: u16,
+        terminal: &TerminalConfig,
+    ) -> Result<Self> {
+        let session = TerminalSession::new(rows, cols, terminal)?;
+        Ok(Self {
+            id,
+            title: title.into(),
+            session,
+            session_closed: false,
+            agent: AgentStatus::default(),
+        })
+    }
 }
 
 /// Outcome of checking the config file for a hot-reload.
@@ -90,7 +134,7 @@ fn poll_config_change(
 
 impl Default for ChromePalette {
     fn default() -> Self {
-        Self::from_opacity_profile(ChromeBridge::default_opacity_profile())
+        Self::from_opacity_profile(default_opacity_profile())
     }
 }
 
@@ -116,6 +160,7 @@ impl ChromePalette {
             ),
             text_primary: Color32::from_rgb(232, 236, 246),
             text_muted: Color32::from_rgb(156, 162, 178),
+            shadow: Color32::from_rgba_unmultiplied(0, 0, 0, profile.shadow_alpha),
         }
     }
 }
@@ -123,15 +168,12 @@ impl ChromePalette {
 pub struct LumiTermApp {
     config: AppConfig,
     tabs: Vec<TerminalTab>,
-    chrome: ChromeBridge,
+    chrome: ChromeState,
     status_message: Option<String>,
     session_title: String,
     rows: u16,
     cols: u16,
-    search_open: bool,
-    search_query: String,
-    search_field_focused: bool,
-    search_needs_focus: bool,
+    search: Search,
     config_path: Option<PathBuf>,
     config_mtime: Option<std::time::SystemTime>,
     last_config_poll: std::time::Instant,
@@ -141,69 +183,16 @@ pub struct LumiTermApp {
 }
 
 impl LumiTermApp {
-    pub fn new(config: AppConfig) -> Result<Self> {
-        let (rows, cols) = estimate_grid_size(
-            config.window.width,
-            config.window.height,
-            fallback_cell_metrics(config.terminal.font_size),
-        );
-
-        let first_session = TerminalSession::new(rows, cols, &config.terminal)
-            .context("creating initial terminal session")?;
-        let first_snapshot = first_session.snapshot();
-        let tabs = vec![TerminalTab {
-            id: 1,
-            title: "Shell 1".to_owned(),
-            follow_output: true,
-            session: first_session,
-            snapshot: first_snapshot,
-            session_closed: false,
-            agent: AgentStatus::default(),
-        }];
-
-        Ok(Self {
-            config,
-            tabs,
-            chrome: ChromeBridge::new(1),
-            status_message: None,
-            session_title: format_session_title(),
-            rows,
-            cols,
-            search_open: false,
-            search_query: String::new(),
-            search_field_focused: false,
-            search_needs_focus: false,
-            config_path: AppConfig::path().ok(),
-            config_mtime: None,
-            last_config_poll: std::time::Instant::now(),
-            agent_monitor: AgentMonitor::new(),
-            agent_sidebar_open: true,
-            next_tab_id: 2,
-        })
-    }
-
-    pub fn error(title: String, message: String) -> Self {
-        let config = AppConfig {
-            window: crate::config::WindowConfig {
-                title,
-                width: 900.0,
-                height: 520.0,
-            },
-            ..AppConfig::default()
-        };
-
+    fn blank(config: AppConfig, status_message: Option<String>) -> Self {
         Self {
             config,
             tabs: Vec::new(),
-            chrome: ChromeBridge::new(0),
-            status_message: Some(message),
+            chrome: ChromeState::new(),
+            status_message,
             session_title: "Lumi-Term".to_owned(),
             rows: MIN_TERM_ROWS,
             cols: MIN_TERM_COLS,
-            search_open: false,
-            search_query: String::new(),
-            search_field_focused: false,
-            search_needs_focus: false,
+            search: Search::default(),
             config_path: None,
             config_mtime: None,
             last_config_poll: std::time::Instant::now(),
@@ -213,24 +202,52 @@ impl LumiTermApp {
         }
     }
 
+    pub fn new(config: AppConfig) -> Result<Self> {
+        let (rows, cols) = estimate_grid_size(
+            config.window.width,
+            config.window.height,
+            fallback_cell_metrics(config.terminal.font_size),
+        );
+        let first_tab = TerminalTab::spawn(1, "Shell 1", rows, cols, &config.terminal)
+            .context("creating initial terminal session")?;
+
+        let mut app = Self::blank(config, None);
+        app.rows = rows;
+        app.cols = cols;
+        app.session_title = format_session_title();
+        app.next_tab_id = 2;
+        app.tabs.push(first_tab);
+        // Seed the mtime from the file the startup load just read. Without it
+        // the first poll sees "changed" and reports a reload the user did not
+        // make.
+        app.config_path = AppConfig::path().ok();
+        app.config_mtime = app.config_path.as_deref().and_then(current_config_mtime);
+        Ok(app)
+    }
+
+    pub fn error(title: String, message: String) -> Self {
+        let mut config = AppConfig::default();
+        config.window.title = title;
+        Self::blank(config, Some(message))
+    }
+
     fn active_tab(&self) -> Option<&TerminalTab> {
-        self.tabs.get(self.chrome.active_tab())
+        self.tabs.get(self.chrome.active_tab(self.tabs.len()))
     }
 
     fn active_tab_mut(&mut self) -> Option<&mut TerminalTab> {
-        let active = self.chrome.active_tab();
+        let active = self.chrome.active_tab(self.tabs.len());
         self.tabs.get_mut(active)
     }
 
     fn create_tab(&mut self, title: impl Into<String>) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        match self.build_tab(title, id) {
+        match TerminalTab::spawn(id, title, self.rows, self.cols, &self.config.terminal) {
             Ok(tab) => {
                 self.tabs.push(tab);
-                self.chrome.set_tab_count(self.tabs.len());
                 self.chrome
-                    .set_active_tab(self.tabs.len().saturating_sub(1));
+                    .set_active_tab(self.tabs.len() - 1, self.tabs.len());
             }
             Err(error) => {
                 self.status_message = Some(format!("new tab failed: {error}"));
@@ -244,59 +261,29 @@ impl LumiTermApp {
         if self.tabs.len() <= 1 {
             return;
         }
-        let active = self.chrome.active_tab();
+        let active = self.chrome.active_tab(self.tabs.len());
         let mut tab = self.tabs.remove(active);
         tab.session.shutdown();
-        self.chrome.set_tab_count(self.tabs.len());
         let next = active.min(self.tabs.len() - 1);
-        self.chrome.set_active_tab(next);
-    }
-
-    fn build_tab(&self, title: impl Into<String>, id: u64) -> Result<TerminalTab> {
-        let session = TerminalSession::new(self.rows, self.cols, &self.config.terminal)
-            .context("creating terminal session")?;
-        let snapshot = session.snapshot();
-        Ok(TerminalTab {
-            id,
-            title: title.into(),
-            follow_output: true,
-            session,
-            snapshot,
-            session_closed: false,
-            agent: AgentStatus::default(),
-        })
+        self.chrome.set_active_tab(next, self.tabs.len());
     }
 
     fn restart_active_tab(&mut self) {
-        let active = self.chrome.active_tab();
-        if let Some(tab) = self.tabs.get_mut(active) {
-            match TerminalSession::new(self.rows, self.cols, &self.config.terminal) {
-                Ok(session) => {
-                    let snapshot = session.snapshot();
-                    tab.session = session;
-                    tab.snapshot = snapshot;
-                    tab.follow_output = true;
-                    tab.session_closed = false;
-                    // The old shell and anything under it are gone, so the
-                    // status starts over rather than reporting a stale exit.
-                    tab.agent = AgentStatus::default();
-                    self.status_message = None;
-                }
-                Err(error) => {
-                    self.status_message = Some(format!("restart failed: {error}"));
-                }
+        let active = self.chrome.active_tab(self.tabs.len());
+        let Some((id, title)) = self.tabs.get(active).map(|tab| (tab.id, tab.title.clone())) else {
+            return;
+        };
+        // A fresh tab starts every field over, including the agent status:
+        // the old shell and anything under it are gone.
+        match TerminalTab::spawn(id, title, self.rows, self.cols, &self.config.terminal) {
+            Ok(tab) => {
+                self.tabs[active] = tab;
+                self.status_message = None;
+            }
+            Err(error) => {
+                self.status_message = Some(format!("restart failed: {error}"));
             }
         }
-    }
-
-    fn select_next_tab(&mut self) {
-        self.chrome.set_tab_count(self.tabs.len());
-        self.chrome.next_tab();
-    }
-
-    fn select_previous_tab(&mut self) {
-        self.chrome.set_tab_count(self.tabs.len());
-        self.chrome.previous_tab();
     }
 
     fn ingest_events(&mut self, ctx: &egui::Context) {
@@ -305,24 +292,26 @@ impl LumiTermApp {
         // hoisted out of the loop: egui delivers everything accumulated since
         // the last frame in one batch, so a Cmd+F and a keypress arriving
         // together would otherwise send that key to the shell. The
-        // `needs_focus` term covers the frame the bar opens, before the
-        // widget reports focus.
+        // `grab_focus` term covers the frame the bar opens, before the widget
+        // reports focus.
         let scroll_delta = ctx.input(|input| input.smooth_scroll_delta.y);
         let wheel_lines = (scroll_delta / self.config.terminal.font_size.max(1.0)).round() as i32;
         if wheel_lines != 0
             && let Some(tab) = self.active_tab_mut()
         {
             tab.session.scroll_by_lines(wheel_lines);
-            tab.follow_output = false;
         }
 
         let events = ctx.input(|input| input.events.clone());
         for event in events {
-            let search_owns_keys =
-                self.search_open && (self.search_field_focused || self.search_needs_focus);
+            let search_owns_keys = self.search.owns_keys();
             match event {
                 egui::Event::Copy => {
-                    self.copy_visible_text(ctx);
+                    // With the search field focused, the platform copy belongs
+                    // to the text in it, not to the screen behind it.
+                    if !search_owns_keys {
+                        self.copy_visible_text(ctx);
+                    }
                 }
                 egui::Event::Text(text) => {
                     if search_owns_keys {
@@ -330,35 +319,18 @@ impl LumiTermApp {
                     }
                     let filtered: String = text.chars().filter(|char| !char.is_control()).collect();
                     if !filtered.is_empty() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.follow_output = true;
-                        }
-                        self.send_text(&filtered);
+                        self.write_active(filtered.as_bytes());
                     }
                 }
                 egui::Event::Paste(text) => {
                     if search_owns_keys {
                         continue;
                     }
-                    // Strip C0 control bytes from pasted text but keep line
-                    // structure: \n becomes \r because shells in raw mode
-                    // expect CR as the Enter key.
-                    let filtered: String = text
-                        .chars()
-                        .filter(|char| !char.is_control() || matches!(char, '\n' | '\r' | '\t'))
-                        .map(|char| match char {
-                            '\n' => '\r',
-                            other => other,
-                        })
-                        .collect();
-                    if !filtered.is_empty() {
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.follow_output = true;
-                        }
-                        // Bracketed paste mode: wrap with ESC[200~ ... ESC[201~
-                        // This lets the shell distinguish pasted text from typed input.
-                        let bracketed = format!("\x1b[200~{}\x1b[201~", filtered);
-                        self.send_text(&bracketed);
+                    let bracketed = self
+                        .active_tab()
+                        .is_some_and(|tab| tab.session.bracketed_paste());
+                    if let Some(bytes) = paste_bytes(&text, bracketed) {
+                        self.write_active(&bytes);
                     }
                 }
                 egui::Event::Key {
@@ -368,12 +340,7 @@ impl LumiTermApp {
                     ..
                 } => {
                     if key == egui::Key::F && (modifiers.command || modifiers.ctrl) {
-                        self.search_open = !self.search_open;
-                        // TextEdit never grabs focus on its own, and the
-                        // search field decides who owns the keyboard. Without
-                        // this, opening the bar with Cmd+F still sent every
-                        // keystroke to the shell.
-                        self.search_needs_focus = self.search_open;
+                        self.search.toggle();
                         continue;
                     }
                     if key == egui::Key::W && modifiers.command && modifiers.shift {
@@ -384,6 +351,19 @@ impl LumiTermApp {
                         self.create_tab("Shell");
                         continue;
                     }
+                    if key == egui::Key::C
+                        && modifiers.shift
+                        && (modifiers.command || modifiers.ctrl)
+                    {
+                        // Screen copy is an app chord, so it works even while
+                        // the search field has the keyboard.
+                        self.copy_visible_text(ctx);
+                        continue;
+                    }
+                    if key == egui::Key::Escape && self.search.open {
+                        self.search.close();
+                        continue;
+                    }
 
                     if search_owns_keys {
                         continue;
@@ -392,37 +372,23 @@ impl LumiTermApp {
                     if key == egui::Key::PageUp && modifiers.shift {
                         if let Some(tab) = self.active_tab_mut() {
                             tab.session.scroll_by_lines(10);
-                            tab.follow_output = false;
                         }
                         continue;
                     }
                     if key == egui::Key::PageDown && modifiers.shift {
                         if let Some(tab) = self.active_tab_mut() {
                             tab.session.scroll_by_lines(-10);
-                            tab.follow_output = false;
                         }
                         continue;
                     }
                     if key == egui::Key::End && modifiers.ctrl {
                         if let Some(tab) = self.active_tab_mut() {
                             tab.session.jump_to_live_output();
-                            tab.follow_output = true;
                         }
                         continue;
                     }
-                    if key == egui::Key::C
-                        && modifiers.shift
-                        && (modifiers.command || modifiers.ctrl)
-                    {
-                        self.copy_visible_text(ctx);
-                        continue;
-                    }
-
                     if let Some(bytes) = map_key_to_bytes(key, modifiers) {
-                        if let Some(tab) = self.active_tab_mut() {
-                            tab.follow_output = true;
-                        }
-                        self.send_bytes(&bytes);
+                        self.write_active(&bytes);
                     }
                 }
                 _ => {}
@@ -430,18 +396,14 @@ impl LumiTermApp {
         }
     }
 
-    fn send_text(&mut self, text: &str) {
-        if let Some(tab) = self.active_tab_mut()
-            && let Err(error) = tab.session.send_text(text)
-        {
-            self.status_message = Some(format!("input error: {error}"));
-        }
-    }
-
-    fn send_bytes(&mut self, bytes: &[u8]) {
-        if let Some(tab) = self.active_tab_mut()
-            && let Err(error) = tab.session.send_bytes(bytes)
-        {
+    /// The one way input reaches the shell. Typing at a prompt means looking
+    /// at the prompt, so anything sent also leaves the scrollback view.
+    fn write_active(&mut self, bytes: &[u8]) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        tab.session.jump_to_live_output();
+        if let Err(error) = tab.session.write(bytes) {
             self.status_message = Some(format!("input error: {error}"));
         }
     }
@@ -460,9 +422,7 @@ impl LumiTermApp {
             // old grid, so report and carry on rather than bailing out.
             if let Err(error) = tab.session.resize(rows, cols) {
                 self.status_message = Some(format!("resize error: {error}"));
-                continue;
             }
-            tab.snapshot = tab.session.snapshot();
         }
     }
 
@@ -479,39 +439,31 @@ impl LumiTermApp {
             .inner_margin(Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let traffic = draw_traffic_lights(ui);
-                    if traffic.close {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if traffic.minimize {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                    }
-                    if traffic.maximize {
-                        let maximized = self.chrome.toggle_maximized();
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(maximized));
+                    match draw_traffic_lights(ui) {
+                        Some(TrafficLight::Close) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        Some(TrafficLight::Minimize) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                        Some(TrafficLight::Maximize) => {
+                            let maximized = self.chrome.toggle_maximized();
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(maximized));
+                        }
+                        None => {}
                     }
 
                     ui.add_space(8.0);
-                    if draw_icon_button(ui, "+", palette) {
-                        self.create_tab("Shell");
-                    }
-                    if draw_icon_button(ui, "⇱", palette) {
-                        self.status_message = Some("Split panes are not available yet.".to_owned());
-                    }
-                    ui.add_space(8.0);
                     ui.label(
-                        RichText::new("Lumi-Term")
+                        RichText::new(&self.config.window.title)
                             .size(14.2)
                             .strong()
                             .color(palette.text_primary),
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if draw_icon_button(ui, "≡", palette) {
-                            self.status_message = Some("Main menu actions coming soon.".to_owned());
-                        }
                         if draw_icon_button(ui, "▦", palette) {
-                            self.select_next_tab();
+                            self.chrome.next_tab(self.tabs.len());
                         }
                         if draw_icon_button(ui, "▤", palette) {
                             self.agent_sidebar_open = !self.agent_sidebar_open;
@@ -529,7 +481,6 @@ impl LumiTermApp {
     }
 
     fn draw_tabbar(&mut self, ui: &mut egui::Ui, palette: ChromePalette) {
-        self.chrome.set_tab_count(self.tabs.len());
         Frame::new()
             .fill(palette.tabbar_bg)
             .stroke(Stroke::new(1.0, palette.window_border.gamma_multiply(0.6)))
@@ -541,13 +492,15 @@ impl LumiTermApp {
                     }
                     ui.add_space(6.0);
 
+                    // A click above can make a tab, so read the count here.
+                    let tab_count = self.tabs.len();
                     let mut clicked_tab: Option<usize> = None;
                     for (index, tab) in self.tabs.iter().enumerate() {
                         if draw_tab_chip(
                             ui,
-                            &(index + 1).to_string(),
+                            index,
                             &tab.title,
-                            index == self.chrome.active_tab(),
+                            index == self.chrome.active_tab(tab_count),
                             palette,
                         ) {
                             clicked_tab = Some(index);
@@ -556,15 +509,12 @@ impl LumiTermApp {
                     }
 
                     if let Some(index) = clicked_tab {
-                        self.chrome.set_active_tab(index);
+                        self.chrome.set_active_tab(index, tab_count);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if draw_icon_button(ui, "⋯", palette) {
-                            self.status_message = Some("Tab context menu coming soon.".to_owned());
-                        }
                         if draw_icon_button(ui, "▣", palette) {
-                            self.select_previous_tab();
+                            self.chrome.previous_tab(self.tabs.len());
                         }
                     });
                 });
@@ -592,12 +542,17 @@ impl LumiTermApp {
                     .inner_margin(Margin::symmetric(10, 8)),
             )
             .show_collapsible(ui, &mut open, |ui| {
-                draw_agent_rows(ui, &self.tabs, self.chrome.active_tab(), palette)
+                draw_agent_rows(
+                    ui,
+                    &self.tabs,
+                    self.chrome.active_tab(self.tabs.len()),
+                    palette,
+                )
             });
         self.agent_sidebar_open = open;
 
         if let Some(clicked) = clicked.and_then(|panel| panel.inner) {
-            self.chrome.set_active_tab(clicked);
+            self.chrome.set_active_tab(clicked, self.tabs.len());
         }
     }
 
@@ -632,11 +587,7 @@ impl LumiTermApp {
             .show(ui, |ui| {
                 let is_scrollback = self
                     .active_tab()
-                    .is_some_and(|tab| tab.snapshot.at_scrollback_top);
-                if let Some(tab) = self.active_tab_mut() {
-                    tab.follow_output = tab.follow_output && !is_scrollback;
-                }
-
+                    .is_some_and(|tab| tab.session.snapshot().scrolled_back);
                 if is_scrollback {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         Frame::new()
@@ -666,7 +617,7 @@ impl LumiTermApp {
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                     if let Some(tab) = self.active_tab() {
                         let font_id = egui::FontId::monospace(self.config.terminal.font_size);
-                        for row in &tab.snapshot.rows {
+                        for row in &tab.session.snapshot().rows {
                             let mut layout_job = egui::text::LayoutJob::default();
                             for span in row {
                                 append_span(&mut layout_job, span, &font_id, theme_fg, theme_bg);
@@ -760,22 +711,12 @@ impl LumiTermApp {
     /// Runs a scrollback search on the active tab, leaving the view at the
     /// nearest match at or above the current position.
     fn run_search(&mut self) -> Option<usize> {
-        let query = self.search_query.clone();
+        let query = self.search.query.clone();
         let tab = self.active_tab_mut()?;
-        let hit = tab.session.search_scrollback(&query);
-        if hit.is_some() {
-            tab.follow_output = false;
-            tab.snapshot = tab.session.snapshot();
-        }
-        hit
+        tab.session.search_scrollback(&query)
     }
 
     fn draw_search_bar(&mut self, ui: &mut egui::Ui) {
-        if !self.search_open {
-            self.search_field_focused = false;
-            return;
-        }
-
         Frame::new()
             .fill(Color32::from_rgba_unmultiplied(24, 26, 30, 240))
             .stroke(Stroke::new(1.0, Color32::from_rgb(60, 64, 70)))
@@ -783,19 +724,20 @@ impl LumiTermApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let response = ui.add(
-                        TextEdit::singleline(&mut self.search_query)
+                        TextEdit::singleline(&mut self.search.query)
                             .hint_text("Search scrollback (Enter)")
                             .desired_width(260.0)
                             .font(TextStyle::Monospace),
                     );
-                    if self.search_needs_focus {
-                        // Memory::request_focus sets the focused widget
-                        // immediately, so has_focus() below is already true
-                        // this frame and ingest_events sees it next frame.
+                    if self.search.grab_focus {
+                        // TextEdit never grabs focus on its own. request_focus
+                        // sets it immediately, so the check below is already
+                        // true this frame and ingest_events sees it next
+                        // frame.
                         response.request_focus();
-                        self.search_needs_focus = false;
+                        self.search.grab_focus = false;
                     }
-                    self.search_field_focused = response.has_focus();
+                    self.search.field_focused = response.has_focus();
 
                     if ui.button("Find").clicked()
                         || ((response.has_focus() || response.lost_focus())
@@ -813,13 +755,8 @@ impl LumiTermApp {
                         response.request_focus();
                     }
 
-                    if ui.button("Close").clicked()
-                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                    {
-                        self.search_open = false;
-                        self.search_query.clear();
-                        self.search_field_focused = false;
-                        self.search_needs_focus = false;
+                    if ui.button("Close").clicked() {
+                        self.search.close();
                     }
                 });
             });
@@ -827,7 +764,7 @@ impl LumiTermApp {
 
     fn copy_visible_text(&self, ctx: &egui::Context) {
         if let Some(tab) = self.active_tab() {
-            let text = snapshot_to_plain_text(&tab.snapshot);
+            let text = snapshot_to_plain_text(tab.session.snapshot());
             ctx.copy_text(text);
         }
     }
@@ -840,29 +777,22 @@ impl eframe::App for LumiTermApp {
         self.poll_config_reload();
         self.poll_agents();
 
-        if let Some(tab) = self.active_tab_mut() {
-            let has_updates = tab.session.poll_output();
-            if has_updates {
-                if tab.follow_output {
-                    tab.session.jump_to_live_output();
-                }
-                tab.snapshot = tab.session.snapshot();
+        // Every tab drains its PTY, or an output-heavy job in a hidden tab
+        // buffers unbounded bytes in its channel. Only the active tab rebuilds
+        // the snapshot the grid draws; the rest catch up when focused.
+        let active = self.chrome.active_tab(self.tabs.len());
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            tab.session.poll_output();
+            if index != active {
+                continue;
+            }
+            if tab.session.is_stale() {
+                tab.session.refresh();
                 ctx.request_repaint();
             }
             if tab.session.is_closed() && !tab.session_closed {
                 tab.session_closed = true;
-                tab.follow_output = false;
                 self.status_message = Some("Session ended. Restart to continue.".to_owned());
-            }
-        }
-
-        // Background tabs must keep draining their PTYs or an output-heavy
-        // job in a hidden tab buffers unbounded bytes in the channel. Their
-        // snapshots stay stale until focused, which is the documented trade.
-        let active = self.chrome.active_tab();
-        for (index, tab) in self.tabs.iter_mut().enumerate() {
-            if index != active {
-                tab.session.poll_output();
             }
         }
 
@@ -878,14 +808,14 @@ impl eframe::App for LumiTermApp {
                 offset: [0, 10],
                 blur: 32,
                 spread: 0,
-                color: Color32::from_rgba_unmultiplied(0, 0, 0, 42),
+                color: palette.shadow,
             })
             .outer_margin(Margin::same(8))
             .inner_margin(Margin::same(0))
             .show(ui, |ui| {
                 self.draw_titlebar(ui, palette, &ctx);
                 self.draw_tabbar(ui, palette);
-                if self.search_open {
+                if self.search.open {
                     self.draw_search_bar(ui);
                 }
                 self.draw_agent_sidebar(ui, palette);
@@ -911,7 +841,7 @@ impl eframe::App for LumiTermApp {
 
 fn draw_tab_chip(
     ui: &mut egui::Ui,
-    index: &str,
+    index: usize,
     title: &str,
     active: bool,
     palette: ChromePalette,
@@ -928,7 +858,7 @@ fn draw_tab_chip(
         Color32::from_rgba_unmultiplied(40, 45, 60, 82)
     };
 
-    let text = format!("#{index}  {title}");
+    let text = format!("#{}  {title}", index + 1);
     ui.add(
         Button::new(RichText::new(text).size(12.6).strong().color(if active {
             palette.text_primary
@@ -1029,20 +959,20 @@ fn draw_icon_button(ui: &mut egui::Ui, icon: &str, palette: ChromePalette) -> bo
     .clicked()
 }
 
-fn draw_traffic_lights(ui: &mut egui::Ui) -> TrafficLightAction {
-    let mut actions = TrafficLightAction::default();
+fn draw_traffic_lights(ui: &mut egui::Ui) -> Option<TrafficLight> {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(44.0, 14.0), Sense::hover());
     let y = rect.center().y;
     let radius = 5.0;
     let spacing = 14.0;
     let start_x = rect.left() + radius + 1.0;
-    let colors = [
-        Color32::from_rgb(255, 95, 87),
-        Color32::from_rgb(255, 189, 46),
-        Color32::from_rgb(41, 203, 65),
+    let lights = [
+        (Color32::from_rgb(255, 95, 87), TrafficLight::Close),
+        (Color32::from_rgb(255, 189, 46), TrafficLight::Minimize),
+        (Color32::from_rgb(41, 203, 65), TrafficLight::Maximize),
     ];
+    let mut clicked = None;
 
-    for (index, color) in colors.into_iter().enumerate() {
+    for (index, (color, action)) in lights.into_iter().enumerate() {
         let x = start_x + (index as f32 * spacing);
         let center = egui::pos2(x, y);
         let hitbox = egui::Rect::from_center_size(center, egui::vec2(12.0, 12.0));
@@ -1059,16 +989,34 @@ fn draw_traffic_lights(ui: &mut egui::Ui) -> TrafficLightAction {
         ui.painter().circle_filled(center, radius, paint_color);
 
         if response.clicked() {
-            match index {
-                0 => actions.close = true,
-                1 => actions.minimize = true,
-                2 => actions.maximize = true,
-                _ => {}
-            }
+            clicked = Some(action);
         }
     }
 
-    actions
+    clicked
+}
+
+/// The bytes a paste sends. C0 control characters are dropped except for
+/// tab and line breaks, and `\n` becomes `\r` because a shell in raw mode
+/// reads CR as Enter. Bracketed-paste markers go around the text only when
+/// the shell turned that mode on.
+fn paste_bytes(text: &str, bracketed: bool) -> Option<Vec<u8>> {
+    let filtered: String = text
+        .chars()
+        .filter(|char| !char.is_control() || matches!(char, '\n' | '\r' | '\t'))
+        .map(|char| match char {
+            '\n' => '\r',
+            other => other,
+        })
+        .collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    Some(if bracketed {
+        format!("\x1b[200~{filtered}\x1b[201~").into_bytes()
+    } else {
+        filtered.into_bytes()
+    })
 }
 
 fn map_key_to_bytes(key: egui::Key, modifiers: egui::Modifiers) -> Option<Vec<u8>> {
@@ -1149,34 +1097,11 @@ fn alt_modified_key_sequence(key: egui::Key, shift: bool) -> Option<Vec<u8>> {
     Some(sequence.into_bytes())
 }
 
+/// Ctrl+A through Ctrl+Z are the control bytes 0x01 through 0x1A, in order.
 fn ctrl_key_to_byte(key: egui::Key) -> Option<u8> {
-    match key {
-        egui::Key::A => Some(0x01),
-        egui::Key::B => Some(0x02),
-        egui::Key::C => Some(0x03),
-        egui::Key::D => Some(0x04),
-        egui::Key::E => Some(0x05),
-        egui::Key::F => Some(0x06),
-        egui::Key::G => Some(0x07),
-        egui::Key::H => Some(0x08),
-        egui::Key::I => Some(0x09),
-        egui::Key::J => Some(0x0A),
-        egui::Key::K => Some(0x0B),
-        egui::Key::L => Some(0x0C),
-        egui::Key::M => Some(0x0D),
-        egui::Key::N => Some(0x0E),
-        egui::Key::O => Some(0x0F),
-        egui::Key::P => Some(0x10),
-        egui::Key::Q => Some(0x11),
-        egui::Key::R => Some(0x12),
-        egui::Key::S => Some(0x13),
-        egui::Key::T => Some(0x14),
-        egui::Key::U => Some(0x15),
-        egui::Key::V => Some(0x16),
-        egui::Key::W => Some(0x17),
-        egui::Key::X => Some(0x18),
-        egui::Key::Y => Some(0x19),
-        egui::Key::Z => Some(0x1A),
+    let mut name = key.name().chars();
+    match (name.next(), name.next()) {
+        (Some(letter @ 'A'..='Z'), None) => Some(letter as u8 - b'A' + 1),
         _ => None,
     }
 }
@@ -1567,6 +1492,30 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
 
     // ---- plain-text snapshot rendering ----
 
+    // ---- paste ----
+
+    #[test]
+    fn paste_keeps_line_structure_and_drops_other_controls() {
+        assert_eq!(
+            paste_bytes("one\ntwo\tthree\x07four", false),
+            Some(b"one\rtwo\tthreefour".to_vec())
+        );
+        assert_eq!(
+            paste_bytes("\x01\x02", false),
+            None,
+            "a paste of only control bytes sends nothing"
+        );
+    }
+
+    #[test]
+    fn paste_is_wrapped_only_when_the_shell_asked_for_brackets() {
+        assert_eq!(
+            paste_bytes("x", true),
+            Some(b"\x1b[200~x\x1b[201~".to_vec())
+        );
+        assert_eq!(paste_bytes("x", false), Some(b"x".to_vec()));
+    }
+
     #[test]
     fn snapshot_to_plain_text_trims_trailing_spaces_per_row() {
         let snapshot = TerminalSnapshot {
@@ -1575,7 +1524,7 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
                 vec![plain_span("  padded  "), plain_span(" ")],
                 vec![plain_span("   ")],
             ],
-            at_scrollback_top: false,
+            scrolled_back: false,
         };
         assert_eq!(snapshot_to_plain_text(&snapshot), "hello world\n  padded\n");
     }
@@ -1584,7 +1533,7 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
     fn snapshot_to_plain_text_empty_snapshot_is_empty_string() {
         let snapshot = TerminalSnapshot {
             rows: Vec::new(),
-            at_scrollback_top: false,
+            scrolled_back: false,
         };
         assert_eq!(snapshot_to_plain_text(&snapshot), "");
     }
@@ -1635,16 +1584,16 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
         );
         assert_eq!(palette.text_primary, Color32::from_rgb(232, 236, 246));
         assert_eq!(palette.text_muted, Color32::from_rgb(156, 162, 178));
+        assert_eq!(palette.shadow, Color32::from_rgba_unmultiplied(0, 0, 0, 8));
     }
 
     #[test]
-    fn chrome_palette_default_matches_native_opacity_profile() {
-        let from_native =
-            ChromePalette::from_opacity_profile(ChromeBridge::default_opacity_profile());
+    fn chrome_palette_default_matches_the_default_opacity_profile() {
+        let from_profile = ChromePalette::from_opacity_profile(default_opacity_profile());
         let from_default = ChromePalette::default();
-        assert_eq!(from_native.desktop_bg, from_default.desktop_bg);
-        assert_eq!(from_native.window_bg, from_default.window_bg);
-        assert_eq!(from_native.terminal_bg, from_default.terminal_bg);
+        assert_eq!(from_profile.desktop_bg, from_default.desktop_bg);
+        assert_eq!(from_profile.window_bg, from_default.window_bg);
+        assert_eq!(from_profile.terminal_bg, from_default.terminal_bg);
     }
 
     // ---- span to egui text format ----
@@ -1724,6 +1673,85 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
 
     // ---- app-level state that needs no PTY ----
 
+    // ---- scrollback redraw ----
+
+    /// A tab whose shell is `cat`, so whatever is written to the PTY comes
+    /// straight back through the parser without a prompt to wait for.
+    fn cat_tab(rows: u16, cols: u16) -> TerminalTab {
+        let terminal = crate::config::TerminalConfig {
+            shell: Some("/bin/cat".to_owned()),
+            working_directory: Some(std::env::temp_dir()),
+            ..AppConfig::default().terminal
+        };
+        TerminalTab::spawn(1, "cat", rows, cols, &terminal).expect("spawn cat")
+    }
+
+    fn poll_until(tab: &mut TerminalTab, deadline: std::time::Instant, needle: &str) -> bool {
+        while std::time::Instant::now() < deadline {
+            tab.session.poll_output();
+            tab.session.refresh();
+            let text = snapshot_to_plain_text(tab.session.snapshot());
+            if text.contains(needle) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn parsed_output_marks_the_view_stale_until_it_is_rebuilt() {
+        let mut tab = cat_tab(10, 40);
+        assert!(!tab.session.is_stale());
+
+        tab.session.write(b"fresh").expect("write to cat");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !tab.session.is_stale() {
+            tab.session.poll_output();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            tab.session.is_stale(),
+            "parsed output should mark the view stale"
+        );
+        assert!(
+            !snapshot_to_plain_text(tab.session.snapshot()).contains("fresh"),
+            "the stale snapshot is the old view, not the new output"
+        );
+
+        tab.session.refresh();
+        assert!(!tab.session.is_stale());
+        assert!(snapshot_to_plain_text(tab.session.snapshot()).contains("fresh"));
+    }
+
+    #[test]
+    fn scrolling_a_tab_redraws_the_grid_it_draws() {
+        let mut tab = cat_tab(10, 40);
+        let lines: String = (1..=40).map(|line| format!("line-{line:02}\r\n")).collect();
+        tab.session.write(lines.as_bytes()).expect("write to cat");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        assert!(
+            poll_until(&mut tab, deadline, "line-40"),
+            "cat should echo all forty lines back through the PTY"
+        );
+        assert!(!tab.session.snapshot().scrolled_back);
+
+        let live = snapshot_to_plain_text(tab.session.snapshot());
+        tab.session.scroll_by_lines(5);
+
+        assert!(
+            tab.session.snapshot().scrolled_back,
+            "five lines back is scrollback, not the live screen"
+        );
+        assert_ne!(
+            snapshot_to_plain_text(tab.session.snapshot()),
+            live,
+            "scrolling must rebuild the snapshot the grid draws"
+        );
+    }
+
     #[test]
     fn error_app_starts_with_no_tabs_and_minimal_grid() {
         let app = LumiTermApp::error("Boom".to_owned(), "it broke".to_owned());
@@ -1733,7 +1761,7 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
         assert_eq!(app.session_title, "Lumi-Term");
         assert_eq!(app.rows, MIN_TERM_ROWS);
         assert_eq!(app.cols, MIN_TERM_COLS);
-        assert_eq!(app.chrome.active_tab(), 0);
+        assert_eq!(app.chrome.active_tab(0), 0);
         assert!(
             app.active_tab().is_none(),
             "error app must not expose a terminal tab"

@@ -18,7 +18,7 @@ cargo run
 - Keeps 10,000 lines of scrollback by default and searches it with `Cmd+F`.
 - Opens multiple tabs, one shell each.
 - Reloads the config file about two seconds after you save it. A broken edit keeps the last good config instead of killing the session.
-- Enables bracketed paste so shells can tell pasted text from typed text.
+- Wraps a paste in bracketed-paste markers when the shell turns that mode on, so it can tell pasted text from typed text.
 
 ## How it compares
 
@@ -92,29 +92,25 @@ Unknown keys are ignored, and the file is re-read every couple of seconds, so yo
 PTY process -> vt100 parser and screen state (src/pty.rs) -> egui draw (src/app.rs) -> pixels
 ```
 
-The PTY spawns your shell, reads its output, and parses escape sequences into a screen snapshot. Each frame draws that snapshot with egui. A small C bridge carries tab and window chrome state across the FFI boundary, and Rust's build script compiles it at build time. I wrote the thing to learn the whole path from keystroke to lit pixel.
+The PTY spawns your shell, reads its output, and parses escape sequences into a screen snapshot. Each frame draws that snapshot with egui. I wrote the thing to learn the whole path from keystroke to lit pixel.
 
 ```
 src/
 ├── main.rs           # eframe entry point, config load, viewport setup
 ├── app.rs            # app state, tabs, key encoding, grid and chrome drawing, config hot-reload
 ├── pty.rs            # PTY spawn, VT parsing, screen snapshots, scrollback search
+├── render.rs         # cell metrics, xterm palette resolution, styled-span formatting
 ├── agent_status.rs   # process-tree scan, agent matching, per-tab state
 ├── config.rs         # TOML load-or-create, defaults
-└── chrome_bridge.rs  # FFI declarations for the native C chrome bridge
-
-native/
-├── lumi_chrome.c     # tab/window chrome state across the FFI boundary
-└── lumi_chrome.h
+└── chrome.rs         # active tab, window maximize, chrome alpha values
 ```
 
 ## What it does not do yet
 
 - It is not xterm-complete. Common sequences work, uncommon ones do not, and it is not a drop-in replacement for xterm.
-- No split panes. The split button in the title bar answers "Split panes are not available yet."
+- No split panes.
 - No mouse. Nothing reads mouse events, so there is no drag-to-select and no mouse reporting for full-screen programs. Copy takes the whole visible screen.
 - No clickable links. URLs on screen are just text.
-- The menu button is a placeholder. It answers "Main menu actions coming soon."
 - The theme section sets only background and foreground. You cannot restyle the 16 ANSI colors.
 
 ## Build and test
@@ -132,4 +128,4 @@ CI runs fmt, clippy with warnings as errors, tests, and `cargo check` on Ubuntu.
 
 ## Requirements
 
-Rust toolchain, a C11 compiler for the bridge, and macOS 12+ or Linux with Wayland or X11. On Linux the link step needs the X11 and Mesa development headers: `libx11-dev`, `libxext-dev`, `libxft-dev`, `libxinerama-dev`, `libxcursor-dev`, `libxrandr-dev`, `libxi-dev`, `libgl1-mesa-dev`, `libegl1-mesa-dev`.
+Rust toolchain and macOS 12+ or Linux with Wayland or X11. On Linux the link step needs the X11 and Mesa development headers: `libx11-dev`, `libxext-dev`, `libxft-dev`, `libxinerama-dev`, `libxcursor-dev`, `libxrandr-dev`, `libxi-dev`, `libgl1-mesa-dev`, `libegl1-mesa-dev`.

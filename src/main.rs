@@ -1,6 +1,6 @@
 mod agent_status;
 mod app;
-mod chrome_bridge;
+mod chrome;
 mod config;
 mod pty;
 mod render;
@@ -31,7 +31,7 @@ fn main() -> eframe::Result {
     eframe::run_native(
         &app_title,
         native_options,
-        Box::new(move |_cc| match LumiTermApp::new(config.clone()) {
+        Box::new(move |_cc| match LumiTermApp::new(config) {
             Ok(app) => Ok(Box::new(app)),
             Err(error) => Ok(Box::new(LumiTermApp::error(
                 app_title_for_error.clone(),
