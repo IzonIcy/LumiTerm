@@ -388,6 +388,10 @@ impl LumiTermApp {
                         self.copy_visible_text(ctx);
                         continue;
                     }
+                    if key == egui::Key::Escape && self.search.open {
+                        self.search.close();
+                        continue;
+                    }
 
                     if search_owns_keys {
                         continue;
@@ -784,9 +788,7 @@ impl LumiTermApp {
                         response.request_focus();
                     }
 
-                    if ui.button("Close").clicked()
-                        || ui.input(|i| i.key_pressed(egui::Key::Escape))
-                    {
+                    if ui.button("Close").clicked() {
                         self.search.close();
                     }
                 });
