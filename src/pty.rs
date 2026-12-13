@@ -84,13 +84,7 @@ impl TerminalSession {
             .master
             .try_clone_reader()
             .context("cloning PTY reader")?;
-        let mut writer = pty_pair.master.take_writer().context("taking PTY writer")?;
-
-        // Enable bracketed paste mode (ESC[?2004h) so pasted text is wrapped
-        // with ESC[200~ ... ESC[201~. This lets the shell distinguish pasted
-        // input from typed input. Best-effort; some shells may not support it.
-        let _ = writer.write_all(b"\x1b[?2004h");
-        let _ = writer.flush();
+        let writer = pty_pair.master.take_writer().context("taking PTY writer")?;
 
         let (output_tx, output_rx) = mpsc::channel();
 
@@ -177,11 +171,14 @@ impl TerminalSession {
     /// Kills the shell and waits for it. Called when a tab is closed while
     /// its session is still running.
     pub fn shutdown(&mut self) {
-        // Disable bracketed paste mode (ESC[?2004l) on clean shutdown.
-        let _ = self.writer.write_all(b"\x1b[?2004l");
-        let _ = self.writer.flush();
-
         self.kill_and_reap();
+    }
+
+    /// True when the program in the shell has turned on bracketed paste
+    /// (DECSET 2004). The terminal only wraps pastes when the far end asked
+    /// for the markers.
+    pub fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
     }
 
     pub fn is_closed(&self) -> bool {

@@ -350,22 +350,11 @@ impl LumiTermApp {
                     if search_owns_keys {
                         continue;
                     }
-                    // Strip C0 control bytes from pasted text but keep line
-                    // structure: \n becomes \r because shells in raw mode
-                    // expect CR as the Enter key.
-                    let filtered: String = text
-                        .chars()
-                        .filter(|char| !char.is_control() || matches!(char, '\n' | '\r' | '\t'))
-                        .map(|char| match char {
-                            '\n' => '\r',
-                            other => other,
-                        })
-                        .collect();
-                    if !filtered.is_empty() {
-                        // Bracketed paste mode: wrap with ESC[200~ ... ESC[201~
-                        // This lets the shell distinguish pasted text from typed input.
-                        let bracketed = format!("\x1b[200~{}\x1b[201~", filtered);
-                        self.write_active(bracketed.as_bytes());
+                    let bracketed = self
+                        .active_tab()
+                        .is_some_and(|tab| tab.session.bracketed_paste());
+                    if let Some(bytes) = paste_bytes(&text, bracketed) {
+                        self.write_active(&bytes);
                     }
                 }
                 egui::Event::Key {
@@ -1036,6 +1025,29 @@ fn draw_traffic_lights(ui: &mut egui::Ui) -> Option<TrafficLight> {
     clicked
 }
 
+/// The bytes a paste sends. C0 control characters are dropped except for
+/// tab and line breaks, and `\n` becomes `\r` because a shell in raw mode
+/// reads CR as Enter. Bracketed-paste markers go around the text only when
+/// the shell turned that mode on.
+fn paste_bytes(text: &str, bracketed: bool) -> Option<Vec<u8>> {
+    let filtered: String = text
+        .chars()
+        .filter(|char| !char.is_control() || matches!(char, '\n' | '\r' | '\t'))
+        .map(|char| match char {
+            '\n' => '\r',
+            other => other,
+        })
+        .collect();
+    if filtered.is_empty() {
+        return None;
+    }
+    Some(if bracketed {
+        format!("\x1b[200~{filtered}\x1b[201~").into_bytes()
+    } else {
+        filtered.into_bytes()
+    })
+}
+
 fn map_key_to_bytes(key: egui::Key, modifiers: egui::Modifiers) -> Option<Vec<u8>> {
     if modifiers.ctrl
         && let Some(control_byte) = ctrl_key_to_byte(key)
@@ -1531,6 +1543,30 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
     }
 
     // ---- plain-text snapshot rendering ----
+
+    // ---- paste ----
+
+    #[test]
+    fn paste_keeps_line_structure_and_drops_other_controls() {
+        assert_eq!(
+            paste_bytes("one\ntwo\tthree\x07four", false),
+            Some(b"one\rtwo\tthreefour".to_vec())
+        );
+        assert_eq!(
+            paste_bytes("\x01\x02", false),
+            None,
+            "a paste of only control bytes sends nothing"
+        );
+    }
+
+    #[test]
+    fn paste_is_wrapped_only_when_the_shell_asked_for_brackets() {
+        assert_eq!(
+            paste_bytes("x", true),
+            Some(b"\x1b[200~x\x1b[201~".to_vec())
+        );
+        assert_eq!(paste_bytes("x", false), Some(b"x".to_vec()));
+    }
 
     #[test]
     fn snapshot_to_plain_text_trims_trailing_spaces_per_row() {

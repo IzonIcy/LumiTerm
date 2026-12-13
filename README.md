@@ -18,7 +18,7 @@ cargo run
 - Keeps 10,000 lines of scrollback by default and searches it with `Cmd+F`.
 - Opens multiple tabs, one shell each.
 - Reloads the config file about two seconds after you save it. A broken edit keeps the last good config instead of killing the session.
-- Enables bracketed paste so shells can tell pasted text from typed text.
+- Wraps a paste in bracketed-paste markers when the shell turns that mode on, so it can tell pasted text from typed text.
 
 ## How it compares
 
