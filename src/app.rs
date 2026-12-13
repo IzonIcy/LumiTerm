@@ -484,10 +484,6 @@ impl LumiTermApp {
                     }
 
                     ui.add_space(8.0);
-                    if draw_icon_button(ui, "+", palette) {
-                        self.create_tab("Shell");
-                    }
-                    ui.add_space(8.0);
                     ui.label(
                         RichText::new("Lumi-Term")
                             .size(14.2)
