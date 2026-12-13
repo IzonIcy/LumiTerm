@@ -219,18 +219,8 @@ impl TerminalSession {
         search_parser_scrollback(&mut self.parser, query)
     }
 
-    pub fn send_text(&mut self, text: &str) -> Result<()> {
-        self.writer
-            .write_all(text.as_bytes())
-            .context("writing text to PTY")?;
-        self.writer.flush().context("flushing PTY writer")?;
-        Ok(())
-    }
-
-    pub fn send_bytes(&mut self, bytes: &[u8]) -> Result<()> {
-        self.writer
-            .write_all(bytes)
-            .context("writing key sequence")?;
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.writer.write_all(bytes).context("writing to PTY")?;
         self.writer.flush().context("flushing PTY writer")?;
         Ok(())
     }

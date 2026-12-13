@@ -334,7 +334,7 @@ impl LumiTermApp {
                     }
                     let filtered: String = text.chars().filter(|char| !char.is_control()).collect();
                     if !filtered.is_empty() {
-                        self.send_text(&filtered);
+                        self.write_active(filtered.as_bytes());
                     }
                 }
                 egui::Event::Paste(text) => {
@@ -356,7 +356,7 @@ impl LumiTermApp {
                         // Bracketed paste mode: wrap with ESC[200~ ... ESC[201~
                         // This lets the shell distinguish pasted text from typed input.
                         let bracketed = format!("\x1b[200~{}\x1b[201~", filtered);
-                        self.send_text(&bracketed);
+                        self.write_active(bracketed.as_bytes());
                     }
                 }
                 egui::Event::Key {
@@ -414,7 +414,7 @@ impl LumiTermApp {
                     }
 
                     if let Some(bytes) = map_key_to_bytes(key, modifiers) {
-                        self.send_bytes(&bytes);
+                        self.write_active(&bytes);
                     }
                 }
                 _ => {}
@@ -422,23 +422,15 @@ impl LumiTermApp {
         }
     }
 
-    fn send_text(&mut self, text: &str) {
-        if let Some(tab) = self.active_tab_mut() {
-            // Typing at a prompt means looking at the prompt, so input always
-            // leaves the scrollback view.
-            tab.jump_to_live();
-            if let Err(error) = tab.session.send_text(text) {
-                self.status_message = Some(format!("input error: {error}"));
-            }
-        }
-    }
-
-    fn send_bytes(&mut self, bytes: &[u8]) {
-        if let Some(tab) = self.active_tab_mut() {
-            tab.jump_to_live();
-            if let Err(error) = tab.session.send_bytes(bytes) {
-                self.status_message = Some(format!("input error: {error}"));
-            }
+    /// The one way input reaches the shell. Typing at a prompt means looking
+    /// at the prompt, so anything sent also leaves the scrollback view.
+    fn write_active(&mut self, bytes: &[u8]) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        tab.jump_to_live();
+        if let Err(error) = tab.session.write(bytes) {
+            self.status_message = Some(format!("input error: {error}"));
         }
     }
 
@@ -1742,7 +1734,7 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
     fn scrolling_a_tab_redraws_the_grid_it_draws() {
         let mut tab = cat_tab(10, 40);
         let lines: String = (1..=40).map(|line| format!("line-{line:02}\r\n")).collect();
-        tab.session.send_text(&lines).expect("write to cat");
+        tab.session.write(lines.as_bytes()).expect("write to cat");
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         assert!(
