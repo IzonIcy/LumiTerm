@@ -50,6 +50,31 @@ struct TerminalTab {
     agent: AgentStatus,
 }
 
+impl TerminalTab {
+    /// The grid draws `snapshot`, so every view change has to rebuild it.
+    fn refresh(&mut self) {
+        self.snapshot = self.session.snapshot();
+    }
+
+    fn scroll(&mut self, lines: i32) {
+        self.session.scroll_by_lines(lines);
+        self.refresh();
+    }
+
+    fn jump_to_live(&mut self) {
+        self.session.jump_to_live_output();
+        self.refresh();
+    }
+
+    fn search(&mut self, query: &str) -> Option<usize> {
+        let hit = self.session.search_scrollback(query);
+        if hit.is_some() {
+            self.refresh();
+        }
+        hit
+    }
+}
+
 /// Outcome of checking the config file for a hot-reload.
 enum ConfigReload {
     /// File unchanged since the last poll; nothing to do.
@@ -312,7 +337,7 @@ impl LumiTermApp {
         if wheel_lines != 0
             && let Some(tab) = self.active_tab_mut()
         {
-            tab.session.scroll_by_lines(wheel_lines);
+            tab.scroll(wheel_lines);
             tab.follow_output = false;
         }
 
@@ -391,21 +416,21 @@ impl LumiTermApp {
 
                     if key == egui::Key::PageUp && modifiers.shift {
                         if let Some(tab) = self.active_tab_mut() {
-                            tab.session.scroll_by_lines(10);
+                            tab.scroll(10);
                             tab.follow_output = false;
                         }
                         continue;
                     }
                     if key == egui::Key::PageDown && modifiers.shift {
                         if let Some(tab) = self.active_tab_mut() {
-                            tab.session.scroll_by_lines(-10);
+                            tab.scroll(-10);
                             tab.follow_output = false;
                         }
                         continue;
                     }
                     if key == egui::Key::End && modifiers.ctrl {
                         if let Some(tab) = self.active_tab_mut() {
-                            tab.session.jump_to_live_output();
+                            tab.jump_to_live();
                             tab.follow_output = true;
                         }
                         continue;
@@ -762,10 +787,9 @@ impl LumiTermApp {
     fn run_search(&mut self) -> Option<usize> {
         let query = self.search_query.clone();
         let tab = self.active_tab_mut()?;
-        let hit = tab.session.search_scrollback(&query);
+        let hit = tab.search(&query);
         if hit.is_some() {
             tab.follow_output = false;
-            tab.snapshot = tab.session.snapshot();
         }
         hit
     }
@@ -1723,6 +1747,69 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
     }
 
     // ---- app-level state that needs no PTY ----
+
+    // ---- scrollback redraw ----
+
+    /// A tab whose shell is `cat`, so whatever is written to the PTY comes
+    /// straight back through the parser without a prompt to wait for.
+    fn cat_tab(rows: u16, cols: u16) -> TerminalTab {
+        let terminal = crate::config::TerminalConfig {
+            shell: Some("/bin/cat".to_owned()),
+            working_directory: Some(std::env::temp_dir()),
+            ..AppConfig::default().terminal
+        };
+        let session = TerminalSession::new(rows, cols, &terminal).expect("spawn cat");
+        let snapshot = session.snapshot();
+        TerminalTab {
+            id: 1,
+            title: "cat".to_owned(),
+            follow_output: true,
+            session,
+            snapshot,
+            session_closed: false,
+            agent: AgentStatus::default(),
+        }
+    }
+
+    fn poll_until(tab: &mut TerminalTab, deadline: std::time::Instant, needle: &str) -> bool {
+        while std::time::Instant::now() < deadline {
+            tab.session.poll_output();
+            let text = snapshot_to_plain_text(&tab.session.snapshot());
+            if text.contains(needle) {
+                tab.refresh();
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn scrolling_a_tab_redraws_the_grid_it_draws() {
+        let mut tab = cat_tab(10, 40);
+        let lines: String = (1..=40).map(|line| format!("line-{line:02}\r\n")).collect();
+        tab.session.send_text(&lines).expect("write to cat");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        assert!(
+            poll_until(&mut tab, deadline, "line-40"),
+            "cat should echo all forty lines back through the PTY"
+        );
+        assert!(!tab.snapshot.at_scrollback_top);
+
+        let live = snapshot_to_plain_text(&tab.snapshot);
+        tab.scroll(5);
+
+        assert!(
+            tab.snapshot.at_scrollback_top,
+            "five lines back is scrollback, not the live screen"
+        );
+        assert_ne!(
+            snapshot_to_plain_text(&tab.snapshot),
+            live,
+            "scrolling must rebuild the snapshot the grid draws"
+        );
+    }
 
     #[test]
     fn error_app_starts_with_no_tabs_and_minimal_grid() {
