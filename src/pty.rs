@@ -377,7 +377,6 @@ pub fn screen_to_snapshot(parser: &Parser) -> TerminalSnapshot {
 
     for row in 0..rows {
         let mut spans = Vec::<StyledSpan>::new();
-        let mut current_span: Option<StyledSpan> = None;
 
         for col in 0..cols {
             let mut style = CellStyle {
@@ -413,20 +412,10 @@ pub fn screen_to_snapshot(parser: &Parser) -> TerminalSnapshot {
                 style.inverse = !style.inverse;
             }
 
-            match current_span.as_mut() {
+            match spans.last_mut() {
                 Some(span) if span.style == style => span.text.push_str(&text),
-                Some(_) => {
-                    if let Some(span) = current_span.take() {
-                        spans.push(span);
-                    }
-                    current_span = Some(StyledSpan { text, style });
-                }
-                None => current_span = Some(StyledSpan { text, style }),
+                _ => spans.push(StyledSpan { text, style }),
             }
-        }
-
-        if let Some(span) = current_span {
-            spans.push(span);
         }
 
         styled_rows.push(spans);
