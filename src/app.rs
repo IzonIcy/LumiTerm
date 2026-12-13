@@ -1098,34 +1098,11 @@ fn alt_modified_key_sequence(key: egui::Key, shift: bool) -> Option<Vec<u8>> {
     Some(sequence.into_bytes())
 }
 
+/// Ctrl+A through Ctrl+Z are the control bytes 0x01 through 0x1A, in order.
 fn ctrl_key_to_byte(key: egui::Key) -> Option<u8> {
-    match key {
-        egui::Key::A => Some(0x01),
-        egui::Key::B => Some(0x02),
-        egui::Key::C => Some(0x03),
-        egui::Key::D => Some(0x04),
-        egui::Key::E => Some(0x05),
-        egui::Key::F => Some(0x06),
-        egui::Key::G => Some(0x07),
-        egui::Key::H => Some(0x08),
-        egui::Key::I => Some(0x09),
-        egui::Key::J => Some(0x0A),
-        egui::Key::K => Some(0x0B),
-        egui::Key::L => Some(0x0C),
-        egui::Key::M => Some(0x0D),
-        egui::Key::N => Some(0x0E),
-        egui::Key::O => Some(0x0F),
-        egui::Key::P => Some(0x10),
-        egui::Key::Q => Some(0x11),
-        egui::Key::R => Some(0x12),
-        egui::Key::S => Some(0x13),
-        egui::Key::T => Some(0x14),
-        egui::Key::U => Some(0x15),
-        egui::Key::V => Some(0x16),
-        egui::Key::W => Some(0x17),
-        egui::Key::X => Some(0x18),
-        egui::Key::Y => Some(0x19),
-        egui::Key::Z => Some(0x1A),
+    let mut name = key.name().chars();
+    match (name.next(), name.next()) {
+        (Some(letter @ 'A'..='Z'), None) => Some(letter as u8 - b'A' + 1),
         _ => None,
     }
 }
