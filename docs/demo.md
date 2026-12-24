@@ -24,6 +24,8 @@ The sidebar matches the executable basename against `claude`, `codex`, `opencode
 mkdir -p ~/bin && cp /bin/sleep ~/bin/claude && export PATH="$HOME/bin:$PATH"
 ```
 
+The stand-in is `sleep`, so give it a duration when you run it: `claude 30` stays alive for thirty seconds, which covers the take and exits on its own if you miss the `Ctrl+C`.
+
 Start the app from a shell that has that `PATH`, or the stand-in will not be found:
 
 ```sh
@@ -35,7 +37,7 @@ Start the app from a shell that has that `PATH`, or the stand-in will not be fou
 Run these in order. Timings assume the default three second scan interval.
 
 1. **0:00** The window opens on `#1 Shell 1`. The sidebar lists one row and its state reads `none`.
-2. **0:06** In the shell, run `claude`. Within one scan the row flips to `running` and the dot turns green. If you used the stand-in, the shell looks idle while the row says `running`, which is the whole claim: the scan sees the process, not the output.
+2. **0:06** In the shell, run `claude` (with the stand-in, `claude 30`). Within one scan the row flips to `running` and the dot turns green. If you used the stand-in, the shell looks idle while the row says `running`, which is the whole claim: the scan sees the process, not the output.
 3. **0:18** Press `Cmd+T`. A second tab appears, the sidebar grows a row, and the new row reads `none`.
 4. **0:30** Switch back to tab one and exit the agent with `Ctrl+C`. The row reads `exited`. If the agent ran longer than ten seconds, a desktop notification fires at the same moment.
 5. **0:42** Click the `▤` button in the title bar. The panel collapses and the grid takes the width back. Click it again to bring the panel back.
@@ -47,7 +49,7 @@ Stop the capture after the hold. Do not close the window on camera, since the ap
 
 **Do not pass `-V`.** `screencapture -V <seconds>` is what produced the frozen tail described above: the file reports its full length while the last stretch repeats one frame. Start the recording with no duration limit and stop it with `kill -INT` instead.
 
-`ffmpeg` is not installed on the machine these were written on. [LumiComp's docs/demo.md](https://github.com/IzonIcy/LumiComp/blob/main/docs/demo.md) carries Swift replacements for both jobs, frame extraction and trimming, which work anywhere a Swift toolchain does.
+The Swift frame and trim helpers this page used to link to are gone: LumiComp dropped its `docs/demo.md`. Install `ffmpeg` (`brew install ffmpeg`) before running the checks below.
 
 Record the window, not the screen. macOS wants a window id for that, and `screencapture` will not look one up, so save this as `/tmp/winid.swift` and pass the id:
 
@@ -74,7 +76,7 @@ The file's duration says nothing about whether the frames are live. Pull frames 
 
 ```sh
 for t in 4 10 20 32 44 54; do
-    swift /tmp/frame.swift demo.mov "frame-$t.png" "$t"
+    ffmpeg -loglevel error -ss "$t" -i demo.mov -frames:v 1 "frame-$t.png"
 done
 ```
 
@@ -83,7 +85,7 @@ The frames must differ, the one at 20 seconds must show two sidebar rows, and th
 Trim and compress:
 
 ```sh
-swift /tmp/clip.swift demo.mov demo.mp4 0 52
+ffmpeg -i demo.mov -t 52 -c:v libx264 -crf 20 -pix_fmt yuv420p demo.mp4
 ```
 
 ## Putting it in the README
