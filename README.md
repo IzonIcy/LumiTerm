@@ -124,7 +124,7 @@ cargo fmt --check
 cargo test
 ```
 
-CI runs fmt, clippy with warnings as errors, tests, and `cargo check` on Ubuntu. Tagged releases build tarballs for Apple silicon macOS and x86_64 Linux, and v0.1.0 has [both](https://github.com/IzonIcy/LumiTerm/releases/tag/v0.1.0).
+CI runs fmt, clippy with warnings as errors, tests, and `cargo check` on Ubuntu. Tagged releases build tarballs for Apple silicon macOS and x86_64 Linux, and v0.2.0 has [both](https://github.com/IzonIcy/LumiTerm/releases/tag/v0.2.0).
 
 ## Requirements
 
