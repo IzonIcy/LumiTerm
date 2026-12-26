@@ -22,17 +22,18 @@ Treat it as a real project with real users (mostly me), not a finished product. 
 ```
 src/
 ├── main.rs           # eframe entry point, config load, viewport setup
-├── app.rs            # App state, tabs, key encoding, window chrome, config hot-reload
+├── app.rs            # App state, tabs, key encoding, window chrome
 ├── render.rs         # Cell metrics, xterm palette resolution, styled-span formatting
 ├── pty.rs            # PTY spawn, VT parsing, screen snapshots, scrollback search
-├── config.rs         # TOML load-or-create, defaults
-├── agent_status.rs   # process-tree scan, agent matching, per-tab state
-└── chrome.rs         # Active tab, window maximize, chrome alpha values
+├── config.rs         # TOML load-or-create, defaults, hot-reload watcher
+├── agent_status.rs   # process-table scan, agent matching, per-tab state
+├── chrome.rs         # Active tab, window maximize, chrome alpha values
+└── wake.rs           # UI wake callback shared by background threads
 ```
 
 The data path: PTY output → `vt100` parser (in `pty.rs`) → screen snapshot (owned by the session) → `app.rs` draws it with egui. Keyboard input goes the other way: egui key event → byte sequence in `app.rs` → written to the PTY.
 
-Line counts for reference: `app.rs` ~1.8k, `pty.rs` ~900, `render.rs` ~270, `agent_status.rs` ~520, `config.rs` ~230, `chrome.rs` ~150, `main.rs` ~40.
+Line counts for reference: `app.rs` ~1.7k, `pty.rs` ~1k, `render.rs` ~270, `agent_status.rs` ~790, `config.rs` ~570, `chrome.rs` ~150, `main.rs` ~40.
 
 Tests sit in each module under `#[cfg(test)]`, 78 in total: agent detection and state transitions in `agent_status.rs`; key encoding and config hot-reload in `app.rs`; palette resolution and grid sizing in `render.rs`; parser and snapshot behaviour in `pty.rs`; chrome state and palette alpha in `chrome.rs`; config loading in `config.rs`.
 

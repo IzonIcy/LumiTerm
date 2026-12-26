@@ -1,19 +1,22 @@
 use crate::{
-    agent_status::{AgentMonitor, AgentState, AgentStatus, WatchTarget, post_notification},
+    agent_status::{
+        AgentMonitor, AgentState, AgentStatus, IDLE_AFTER, WatchTarget, post_notification,
+    },
     chrome::{ChromeState, OpacityProfile, default_opacity_profile},
-    config::{AppConfig, TerminalConfig},
+    config::{AppConfig, ConfigUpdate, ConfigWatcher, TerminalConfig, current_config_mtime},
     pty::{TerminalSession, TerminalSnapshot},
     render::{
         MIN_TERM_COLS, MIN_TERM_ROWS, append_span, cell_metrics_from_context, estimate_grid_size,
         fallback_cell_metrics,
     },
+    wake::Wake,
 };
 use anyhow::{Context, Result};
 use eframe::egui::{
     self, Align, Button, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Shadow,
     Stroke, TextEdit, TextStyle,
 };
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 const AGENT_SIDEBAR_WIDTH: f32 = 188.0;
@@ -82,8 +85,9 @@ impl TerminalTab {
         rows: u16,
         cols: u16,
         terminal: &TerminalConfig,
+        wake: Option<Wake>,
     ) -> Result<Self> {
-        let session = TerminalSession::new(rows, cols, terminal)?;
+        let session = TerminalSession::new(rows, cols, terminal, wake)?;
         Ok(Self {
             id,
             title: title.into(),
@@ -91,44 +95,6 @@ impl TerminalTab {
             session_closed: false,
             agent: AgentStatus::default(),
         })
-    }
-}
-
-/// Outcome of checking the config file for a hot-reload.
-enum ConfigReload {
-    /// File unchanged since the last poll; nothing to do.
-    Unchanged,
-    /// File changed and parsed cleanly; carry the fresh config and its mtime.
-    Reloaded(AppConfig, Option<std::time::SystemTime>),
-    /// File changed but does not parse; keep the last good config. The mtime
-    /// is still recorded so we don't re-parse the same broken file every 2s.
-    Invalid(Option<std::time::SystemTime>),
-}
-
-fn current_config_mtime(path: &std::path::Path) -> Option<std::time::SystemTime> {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|meta| meta.modified().ok())
-}
-
-fn poll_config_change(
-    path: &std::path::Path,
-    last_mtime: Option<std::time::SystemTime>,
-) -> ConfigReload {
-    let mtime = current_config_mtime(path);
-    if mtime == last_mtime {
-        return ConfigReload::Unchanged;
-    }
-    // Startup creates a default config when none exists, but a *deleted*
-    // config mid-session must not: load_or_create_at would silently write
-    // factory defaults over nothing, discarding the user's settings. Keep
-    // the last good values instead.
-    if !path.exists() {
-        return ConfigReload::Invalid(mtime);
-    }
-    match AppConfig::load_or_create_at(path) {
-        Ok(fresh) => ConfigReload::Reloaded(fresh, mtime),
-        Err(_) => ConfigReload::Invalid(mtime),
     }
 }
 
@@ -174,16 +140,15 @@ pub struct LumiTermApp {
     rows: u16,
     cols: u16,
     search: Search,
-    config_path: Option<PathBuf>,
-    config_mtime: Option<std::time::SystemTime>,
-    last_config_poll: std::time::Instant,
+    config_watcher: Option<ConfigWatcher>,
     agent_monitor: AgentMonitor,
     agent_sidebar_open: bool,
     next_tab_id: u64,
+    wake: Wake,
 }
 
 impl LumiTermApp {
-    fn blank(config: AppConfig, status_message: Option<String>) -> Self {
+    fn blank(config: AppConfig, status_message: Option<String>, wake: Wake) -> Self {
         Self {
             config,
             tabs: Vec::new(),
@@ -193,25 +158,32 @@ impl LumiTermApp {
             rows: MIN_TERM_ROWS,
             cols: MIN_TERM_COLS,
             search: Search::default(),
-            config_path: None,
-            config_mtime: None,
-            last_config_poll: std::time::Instant::now(),
-            agent_monitor: AgentMonitor::new(),
+            config_watcher: None,
+            agent_monitor: AgentMonitor::new(Some(wake.clone())),
             agent_sidebar_open: true,
             next_tab_id: 1,
+            wake,
         }
     }
 
-    pub fn new(config: AppConfig) -> Result<Self> {
+    pub fn new(config: AppConfig, ctx: &egui::Context) -> Result<Self> {
+        let wake = wake_from_context(ctx);
         let (rows, cols) = estimate_grid_size(
             config.window.width,
             config.window.height,
             fallback_cell_metrics(config.terminal.font_size),
         );
-        let first_tab = TerminalTab::spawn(1, "Shell 1", rows, cols, &config.terminal)
-            .context("creating initial terminal session")?;
+        let first_tab = TerminalTab::spawn(
+            1,
+            "Shell 1",
+            rows,
+            cols,
+            &config.terminal,
+            Some(wake.clone()),
+        )
+        .context("creating initial terminal session")?;
 
-        let mut app = Self::blank(config, None);
+        let mut app = Self::blank(config, None, wake.clone());
         app.rows = rows;
         app.cols = cols;
         app.session_title = format_session_title();
@@ -220,15 +192,17 @@ impl LumiTermApp {
         // Seed the mtime from the file the startup load just read. Without it
         // the first poll sees "changed" and reports a reload the user did not
         // make.
-        app.config_path = AppConfig::path().ok();
-        app.config_mtime = app.config_path.as_deref().and_then(current_config_mtime);
+        if let Ok(path) = AppConfig::path() {
+            let mtime = current_config_mtime(&path);
+            app.config_watcher = Some(ConfigWatcher::start(path, mtime, wake));
+        }
         Ok(app)
     }
 
-    pub fn error(title: String, message: String) -> Self {
+    pub fn error(title: String, message: String, ctx: &egui::Context) -> Self {
         let mut config = AppConfig::default();
         config.window.title = title;
-        Self::blank(config, Some(message))
+        Self::blank(config, Some(message), wake_from_context(ctx))
     }
 
     fn active_tab(&self) -> Option<&TerminalTab> {
@@ -243,7 +217,14 @@ impl LumiTermApp {
     fn create_tab(&mut self, title: impl Into<String>) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        match TerminalTab::spawn(id, title, self.rows, self.cols, &self.config.terminal) {
+        match TerminalTab::spawn(
+            id,
+            title,
+            self.rows,
+            self.cols,
+            &self.config.terminal,
+            Some(self.wake.clone()),
+        ) {
             Ok(tab) => {
                 self.tabs.push(tab);
                 self.chrome
@@ -275,7 +256,14 @@ impl LumiTermApp {
         };
         // A fresh tab starts every field over, including the agent status:
         // the old shell and anything under it are gone.
-        match TerminalTab::spawn(id, title, self.rows, self.cols, &self.config.terminal) {
+        match TerminalTab::spawn(
+            id,
+            title,
+            self.rows,
+            self.cols,
+            &self.config.terminal,
+            Some(self.wake.clone()),
+        ) {
             Ok(tab) => {
                 self.tabs[active] = tab;
                 self.status_message = None;
@@ -650,32 +638,24 @@ impl LumiTermApp {
             });
     }
 
-    /// Re-reads the config file when it changed on disk (polled every 2s).
-    /// A malformed edit keeps the last good config; the change is picked up
-    /// on the next successful parse.
+    /// Applies a config change the background watcher reported. A malformed
+    /// edit keeps the last good config; the change is picked up on the next
+    /// successful parse.
     fn poll_config_reload(&mut self) {
-        if self.last_config_poll.elapsed() < Duration::from_secs(2) {
-            return;
-        }
-        self.last_config_poll = std::time::Instant::now();
-
-        let Some(path) = self.config_path.clone() else {
+        let Some(watcher) = &self.config_watcher else {
             return;
         };
-
-        match poll_config_change(&path, self.config_mtime) {
-            ConfigReload::Unchanged => {}
-            ConfigReload::Reloaded(fresh, mtime) => {
-                self.config_mtime = mtime;
+        match watcher.poll() {
+            Some(ConfigUpdate::Reloaded(fresh)) => {
                 self.config = fresh;
                 self.status_message = Some("Config reloaded.".to_owned());
             }
             // Keep running with the previous config; try again next edit.
-            ConfigReload::Invalid(mtime) => {
-                self.config_mtime = mtime;
+            Some(ConfigUpdate::Invalid) => {
                 self.status_message =
                     Some("Config has errors — still using last good values.".to_owned());
             }
+            None => {}
         }
     }
 
@@ -705,6 +685,25 @@ impl LumiTermApp {
             {
                 post_notification(&exit.notification_body(&tab.title));
             }
+        }
+    }
+
+    /// A running agent turns Idle after `IDLE_AFTER` of silence, which needs
+    /// one wakeup at that deadline. Idle agents schedule nothing.
+    fn schedule_agent_idle_repaint(&self, ctx: &egui::Context) {
+        let mut soonest: Option<Duration> = None;
+        for tab in &self.tabs {
+            let age = tab.session.output_age();
+            if tab.agent.state(age) == AgentState::Running {
+                let remaining = IDLE_AFTER.saturating_sub(age) + Duration::from_millis(1);
+                soonest = Some(match soonest {
+                    Some(current) => current.min(remaining),
+                    None => remaining,
+                });
+            }
+        }
+        if let Some(remaining) = soonest {
+            ctx.request_repaint_after(remaining);
         }
     }
 
@@ -788,7 +787,6 @@ impl eframe::App for LumiTermApp {
             }
             if tab.session.is_stale() {
                 tab.session.refresh();
-                ctx.request_repaint();
             }
             if tab.session.is_closed() && !tab.session_closed {
                 tab.session_closed = true;
@@ -835,8 +833,13 @@ impl eframe::App for LumiTermApp {
                 }
             });
 
-        ctx.request_repaint_after(Duration::from_millis(16));
+        self.schedule_agent_idle_repaint(&ctx);
     }
+}
+
+fn wake_from_context(ctx: &egui::Context) -> Wake {
+    let ctx = ctx.clone();
+    Arc::new(move || ctx.request_repaint())
 }
 
 fn draw_tab_chip(
@@ -1132,109 +1135,6 @@ mod tests {
     use crate::pty::{CellStyle, StyledSpan};
     use crate::render::tests::{theme_bg, theme_fg};
     use vt100::Color;
-
-    #[test]
-    fn config_reload_unchanged_when_mtime_matches() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("lumi-term.toml");
-        std::fs::write(
-            &path,
-            toml::to_string_pretty(&AppConfig::default()).expect("serialize"),
-        )
-        .expect("write config");
-
-        let mtime = current_config_mtime(&path);
-        assert!(mtime.is_some(), "written file should have an mtime");
-
-        match poll_config_change(&path, mtime) {
-            ConfigReload::Unchanged => {}
-            _ => panic!("identical mtime must be treated as Unchanged"),
-        }
-    }
-
-    #[test]
-    fn config_reload_reloads_valid_changes() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("lumi-term.toml");
-        std::fs::write(
-            &path,
-            r#"
-window = { title = "First", width = 100.0, height = 50.0 }
-terminal = { font_size = 12.0, scrollback = 500 }
-theme = { background = [1, 2, 3], foreground = [4, 5, 6] }
-"#,
-        )
-        .expect("write config");
-        let old_mtime = current_config_mtime(&path);
-
-        // Give the filesystem a new mtime for the edit.
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(
-            &path,
-            r#"
-window = { title = "Second", width = 200.0, height = 80.0 }
-terminal = { font_size = 14.0, scrollback = 2_000 }
-theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
-"#,
-        )
-        .expect("rewrite config");
-
-        match poll_config_change(&path, old_mtime) {
-            ConfigReload::Reloaded(config, _) => {
-                assert_eq!(config.window.title, "Second");
-                assert_eq!(config.terminal.scrollback, 2_000);
-            }
-            _ => panic!("a valid edited config must reload"),
-        }
-    }
-
-    #[test]
-    fn config_reload_reports_invalid_edit_without_crashing() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("lumi-term.toml");
-        std::fs::write(
-            &path,
-            toml::to_string_pretty(&AppConfig::default()).expect("serialize"),
-        )
-        .expect("write good config first");
-        let good_mtime = current_config_mtime(&path);
-
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        std::fs::write(&path, "terminal = { scrollback = }").expect("write broken config");
-
-        // A mid-edit broken file must surface as Invalid (keep last good
-        // config), never as a crash or a silent Unchanged.
-        match poll_config_change(&path, good_mtime) {
-            ConfigReload::Invalid(_) => {}
-            ConfigReload::Reloaded(_, _) => panic!("broken config must not parse"),
-            ConfigReload::Unchanged => panic!("changed file must not be reported unchanged"),
-        }
-
-        // And the same broken file on the next poll is correctly skipped.
-        let bad_mtime = current_config_mtime(&path);
-        assert!(matches!(
-            poll_config_change(&path, bad_mtime),
-            ConfigReload::Unchanged
-        ));
-    }
-
-    #[test]
-    fn config_reload_treats_missing_file_as_invalid_not_fatal() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let path = dir.path().join("deleted-mid-session.toml");
-        std::fs::write(
-            &path,
-            toml::to_string_pretty(&AppConfig::default()).expect("s"),
-        )
-        .expect("write config");
-        let mtime = current_config_mtime(&path);
-        std::fs::remove_file(&path).expect("delete config");
-
-        match poll_config_change(&path, mtime) {
-            ConfigReload::Invalid(None) => {}
-            _ => panic!("a deleted config must keep the last good values"),
-        }
-    }
 
     fn plain_span(text: &str) -> StyledSpan {
         StyledSpan {
@@ -1672,7 +1572,7 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
             working_directory: Some(std::env::temp_dir()),
             ..AppConfig::default().terminal
         };
-        TerminalTab::spawn(1, "cat", rows, cols, &terminal).expect("spawn cat")
+        TerminalTab::spawn(1, "cat", rows, cols, &terminal, None).expect("spawn cat")
     }
 
     fn poll_until(tab: &mut TerminalTab, deadline: std::time::Instant, needle: &str) -> bool {
@@ -1743,7 +1643,8 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
 
     #[test]
     fn error_app_starts_with_no_tabs_and_minimal_grid() {
-        let app = LumiTermApp::error("Boom".to_owned(), "it broke".to_owned());
+        let ctx = egui::Context::default();
+        let app = LumiTermApp::error("Boom".to_owned(), "it broke".to_owned(), &ctx);
 
         assert!(app.tabs.is_empty());
         assert_eq!(app.status_message.as_deref(), Some("it broke"));
