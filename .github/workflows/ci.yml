@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   rust:
     name: Rust
@@ -36,5 +40,3 @@ jobs:
       - name: Test
         run: cargo test
 
-      - name: Check
-        run: cargo check
