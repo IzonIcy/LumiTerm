@@ -132,7 +132,7 @@ pub(crate) fn cell_metrics_from_context(ctx: &egui::Context, font_size: f32) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn plain_style() -> CellStyle {
@@ -147,11 +147,11 @@ mod tests {
         }
     }
 
-    fn theme_fg() -> Color32 {
+    pub(crate) fn theme_fg() -> Color32 {
         Color32::from_rgb(200, 200, 200)
     }
 
-    fn theme_bg() -> Color32 {
+    pub(crate) fn theme_bg() -> Color32 {
         Color32::from_rgb(10, 10, 10)
     }
 

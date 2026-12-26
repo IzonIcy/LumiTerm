@@ -1130,6 +1130,7 @@ fn format_session_title() -> String {
 mod tests {
     use super::*;
     use crate::pty::{CellStyle, StyledSpan};
+    use crate::render::tests::{theme_bg, theme_fg};
     use vt100::Color;
 
     #[test]
@@ -1248,14 +1249,6 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
                 inverse: false,
             },
         }
-    }
-
-    fn theme_fg() -> Color32 {
-        Color32::from_rgb(200, 200, 200)
-    }
-
-    fn theme_bg() -> Color32 {
-        Color32::from_rgb(10, 10, 10)
     }
 
     // ---- key to terminal byte mapping ----
@@ -1490,8 +1483,6 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
         );
     }
 
-    // ---- plain-text snapshot rendering ----
-
     // ---- paste ----
 
     #[test]
@@ -1670,8 +1661,6 @@ theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
         );
         assert_eq!(inverse_section.format.background, theme_fg());
     }
-
-    // ---- app-level state that needs no PTY ----
 
     // ---- scrollback redraw ----
 

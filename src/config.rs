@@ -104,7 +104,6 @@ mod tests {
         let path = dir.path().join("lumi-term.toml");
 
         let config = AppConfig::load_or_create_at(&path).expect("load or create");
-        assert!(!path.exists() || path.exists());
         assert_eq!(config.window.title, "Lumi-Term");
         assert_eq!(config.terminal.scrollback, 10_000);
         assert_eq!(config.theme.background, [17, 17, 17]);
