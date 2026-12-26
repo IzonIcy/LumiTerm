@@ -4,6 +4,7 @@ mod chrome;
 mod config;
 mod pty;
 mod render;
+mod wake;
 
 use app::LumiTermApp;
 use config::AppConfig;
@@ -31,11 +32,12 @@ fn main() -> eframe::Result {
     eframe::run_native(
         &app_title,
         native_options,
-        Box::new(move |_cc| match LumiTermApp::new(config) {
+        Box::new(move |cc| match LumiTermApp::new(config, &cc.egui_ctx) {
             Ok(app) => Ok(Box::new(app)),
             Err(error) => Ok(Box::new(LumiTermApp::error(
                 app_title_for_error.clone(),
                 error.to_string(),
+                &cc.egui_ctx,
             ))),
         }),
     )

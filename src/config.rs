@@ -1,9 +1,13 @@
+use crate::wake::Wake;
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    thread::{self, JoinHandle},
+    time::{Duration, SystemTime},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,9 +98,145 @@ impl AppConfig {
     }
 }
 
+/// How often the config watcher checks the file's mtime.
+pub const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Outcome of checking the config file for a hot-reload.
+pub enum ConfigReload {
+    /// File unchanged since the last poll; nothing to do.
+    Unchanged,
+    /// File changed and parsed cleanly; carry the fresh config and its mtime.
+    Reloaded(AppConfig, Option<SystemTime>),
+    /// File changed but does not parse; keep the last good config. The mtime
+    /// is still recorded so we don't re-parse the same broken file every 2s.
+    Invalid(Option<SystemTime>),
+}
+
+pub fn current_config_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+}
+
+pub fn poll_config_change(path: &Path, last_mtime: Option<SystemTime>) -> ConfigReload {
+    let mtime = current_config_mtime(path);
+    if mtime == last_mtime {
+        return ConfigReload::Unchanged;
+    }
+    // Startup creates a default config when none exists, but a *deleted*
+    // config mid-session must not: load_or_create_at would silently write
+    // factory defaults over nothing, discarding the user's settings. Keep
+    // the last good values instead.
+    if !path.exists() {
+        return ConfigReload::Invalid(mtime);
+    }
+    match AppConfig::load_or_create_at(path) {
+        Ok(fresh) => ConfigReload::Reloaded(fresh, mtime),
+        Err(_) => ConfigReload::Invalid(mtime),
+    }
+}
+
+/// A change the watcher reports to the UI.
+pub enum ConfigUpdate {
+    Reloaded(AppConfig),
+    Invalid,
+}
+
+/// Watches the config file on a worker thread and wakes the UI only when the
+/// file changed, so the UI thread keeps no timer for hot-reloads.
+pub struct ConfigWatcher {
+    updates: Receiver<ConfigUpdate>,
+    stop: Option<Sender<()>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ConfigWatcher {
+    pub fn start(path: PathBuf, initial_mtime: Option<SystemTime>, wake: Wake) -> Self {
+        Self::start_with_interval(path, initial_mtime, wake, CONFIG_POLL_INTERVAL)
+    }
+
+    fn start_with_interval(
+        path: PathBuf,
+        initial_mtime: Option<SystemTime>,
+        wake: Wake,
+        interval: Duration,
+    ) -> Self {
+        let (update_tx, updates) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("lumi-term-config-watch".to_owned())
+            .spawn(move || watch_config(path, initial_mtime, update_tx, stop_rx, wake, interval))
+            .ok();
+        Self {
+            updates,
+            stop: Some(stop_tx),
+            worker,
+        }
+    }
+
+    /// The newest change since the last call. Never blocks.
+    pub fn poll(&self) -> Option<ConfigUpdate> {
+        let mut latest = None;
+        while let Ok(update) = self.updates.try_recv() {
+            latest = Some(update);
+        }
+        latest
+    }
+}
+
+impl Drop for ConfigWatcher {
+    fn drop(&mut self) {
+        // Dropping the sender wakes the worker out of recv_timeout so it exits
+        // now instead of after another interval.
+        self.stop = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn watch_config(
+    path: PathBuf,
+    mut last_mtime: Option<SystemTime>,
+    updates: Sender<ConfigUpdate>,
+    stop: Receiver<()>,
+    wake: Wake,
+    interval: Duration,
+) {
+    loop {
+        match stop.recv_timeout(interval) {
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        match poll_config_change(&path, last_mtime) {
+            ConfigReload::Unchanged => {}
+            ConfigReload::Reloaded(config, mtime) => {
+                last_mtime = mtime;
+                if updates.send(ConfigUpdate::Reloaded(config)).is_err() {
+                    return;
+                }
+                wake();
+            }
+            ConfigReload::Invalid(mtime) => {
+                last_mtime = mtime;
+                if updates.send(ConfigUpdate::Invalid).is_err() {
+                    return;
+                }
+                wake();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::AppConfig;
+    use super::{
+        AppConfig, ConfigReload, ConfigUpdate, ConfigWatcher, current_config_mtime,
+        poll_config_change,
+    };
+    use crate::wake::Wake;
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn creates_default_config_when_missing() {
@@ -228,6 +368,204 @@ theme = { background = [1, 2, 3], foreground = [4, 5, 6], extra_theme_key = "x" 
         assert_eq!(
             path.file_name().and_then(|name| name.to_str()),
             Some("lumi-term.toml")
+        );
+    }
+
+    // ---- hot reload ----
+
+    #[test]
+    fn config_reload_unchanged_when_mtime_matches() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("lumi-term.toml");
+        std::fs::write(
+            &path,
+            toml::to_string_pretty(&AppConfig::default()).expect("serialize"),
+        )
+        .expect("write config");
+
+        let mtime = current_config_mtime(&path);
+        assert!(mtime.is_some(), "written file should have an mtime");
+
+        match poll_config_change(&path, mtime) {
+            ConfigReload::Unchanged => {}
+            _ => panic!("identical mtime must be treated as Unchanged"),
+        }
+    }
+
+    #[test]
+    fn config_reload_reloads_valid_changes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("lumi-term.toml");
+        std::fs::write(
+            &path,
+            r#"
+window = { title = "First", width = 100.0, height = 50.0 }
+terminal = { font_size = 12.0, scrollback = 500 }
+theme = { background = [1, 2, 3], foreground = [4, 5, 6] }
+"#,
+        )
+        .expect("write config");
+        let old_mtime = current_config_mtime(&path);
+
+        // Give the filesystem a new mtime for the edit.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(
+            &path,
+            r#"
+window = { title = "Second", width = 200.0, height = 80.0 }
+terminal = { font_size = 14.0, scrollback = 2_000 }
+theme = { background = [9, 9, 9], foreground = [240, 240, 240] }
+"#,
+        )
+        .expect("rewrite config");
+
+        match poll_config_change(&path, old_mtime) {
+            ConfigReload::Reloaded(config, _) => {
+                assert_eq!(config.window.title, "Second");
+                assert_eq!(config.terminal.scrollback, 2_000);
+            }
+            _ => panic!("a valid edited config must reload"),
+        }
+    }
+
+    #[test]
+    fn config_reload_reports_invalid_edit_without_crashing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("lumi-term.toml");
+        std::fs::write(
+            &path,
+            toml::to_string_pretty(&AppConfig::default()).expect("serialize"),
+        )
+        .expect("write good config first");
+        let good_mtime = current_config_mtime(&path);
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path, "terminal = { scrollback = }").expect("write broken config");
+
+        // A mid-edit broken file must surface as Invalid (keep last good
+        // config), never as a crash or a silent Unchanged.
+        match poll_config_change(&path, good_mtime) {
+            ConfigReload::Invalid(_) => {}
+            ConfigReload::Reloaded(_, _) => panic!("broken config must not parse"),
+            ConfigReload::Unchanged => panic!("changed file must not be reported unchanged"),
+        }
+
+        // And the same broken file on the next poll is correctly skipped.
+        let bad_mtime = current_config_mtime(&path);
+        assert!(matches!(
+            poll_config_change(&path, bad_mtime),
+            ConfigReload::Unchanged
+        ));
+    }
+
+    #[test]
+    fn config_reload_treats_missing_file_as_invalid_not_fatal() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("deleted-mid-session.toml");
+        std::fs::write(
+            &path,
+            toml::to_string_pretty(&AppConfig::default()).expect("s"),
+        )
+        .expect("write config");
+        let mtime = current_config_mtime(&path);
+        std::fs::remove_file(&path).expect("delete config");
+
+        match poll_config_change(&path, mtime) {
+            ConfigReload::Invalid(None) => {}
+            _ => panic!("a deleted config must keep the last good values"),
+        }
+    }
+
+    #[test]
+    fn watcher_reports_a_valid_edit_and_wakes_the_ui() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("lumi-term.toml");
+        std::fs::write(
+            &path,
+            toml::to_string_pretty(&AppConfig::default()).expect("serialize"),
+        )
+        .expect("write config");
+        let mtime = current_config_mtime(&path);
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let wake: Wake = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+        let watcher = ConfigWatcher::start_with_interval(
+            path.clone(),
+            mtime,
+            wake,
+            Duration::from_millis(20),
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(
+            &path,
+            r#"
+window = { title = "Watched", width = 100.0, height = 50.0 }
+terminal = { font_size = 12.0, scrollback = 500 }
+theme = { background = [1, 2, 3], foreground = [4, 5, 6] }
+"#,
+        )
+        .expect("rewrite config");
+
+        wake_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("an edit should wake the UI");
+        match watcher.poll() {
+            Some(ConfigUpdate::Reloaded(config)) => assert_eq!(config.window.title, "Watched"),
+            _ => panic!("expected a reloaded config"),
+        }
+    }
+
+    #[test]
+    fn watcher_reports_an_invalid_edit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("lumi-term.toml");
+        std::fs::write(
+            &path,
+            toml::to_string_pretty(&AppConfig::default()).expect("serialize"),
+        )
+        .expect("write config");
+        let mtime = current_config_mtime(&path);
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let wake: Wake = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+        let watcher = ConfigWatcher::start_with_interval(
+            path.clone(),
+            mtime,
+            wake,
+            Duration::from_millis(20),
+        );
+
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&path, "terminal = { scrollback = }").expect("write broken config");
+
+        wake_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a broken edit should wake the UI");
+        assert!(matches!(watcher.poll(), Some(ConfigUpdate::Invalid)));
+    }
+
+    #[test]
+    fn watcher_stops_when_dropped() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("lumi-term.toml");
+        std::fs::write(
+            &path,
+            toml::to_string_pretty(&AppConfig::default()).expect("serialize"),
+        )
+        .expect("write config");
+        let mtime = current_config_mtime(&path);
+        let wake: Wake = Arc::new(|| {});
+        let watcher =
+            ConfigWatcher::start_with_interval(path, mtime, wake, Duration::from_secs(60));
+
+        let started = Instant::now();
+        drop(watcher);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "dropping the watcher should stop its worker promptly"
         );
     }
 }

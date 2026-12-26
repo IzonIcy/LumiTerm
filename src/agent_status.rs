@@ -1,8 +1,10 @@
 //! Which coding agent, if any, is running inside a tab's shell.
 //!
-//! Detection is a process-tree walk over one `ps` snapshot, so it needs no
-//! shell hooks, no environment variables, and no cooperation from the agent.
+//! Detection is a process-tree walk over one process-table snapshot, so it
+//! needs no shell hooks, no environment variables, and no cooperation from
+//! the agent.
 
+use crate::wake::Wake;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -64,19 +66,49 @@ pub fn agent_name(comm: &str) -> Option<&'static str> {
 
 /// The nearest agent process below `root`, breadth-first. Processes outside
 /// that tree belong to other tabs and are never returned.
+#[cfg(test)]
 pub fn find_agent_descendant(entries: &[ProcessEntry], root: u32) -> Option<AgentProcess> {
+    let children = children_by_parent(entries);
+    find_agent_descendant_in(&children, root)
+}
+
+fn children_by_parent(entries: &[ProcessEntry]) -> HashMap<u32, Vec<&ProcessEntry>> {
     let mut children: HashMap<u32, Vec<&ProcessEntry>> = HashMap::new();
     for entry in entries {
         children.entry(entry.ppid).or_default().push(entry);
     }
+    children
+}
 
+#[cfg(test)]
+fn find_agent_descendant_in(
+    children: &HashMap<u32, Vec<&ProcessEntry>>,
+    root: u32,
+) -> Option<AgentProcess> {
+    walk_agent_descendant(children, root, |child| agent_name(&child.comm))
+}
+
+fn find_agent_descendant_live(
+    children: &HashMap<u32, Vec<&ProcessEntry>>,
+    root: u32,
+) -> Option<AgentProcess> {
+    walk_agent_descendant(children, root, |child| {
+        agent_name_for_pid(child.pid, &child.comm)
+    })
+}
+
+fn walk_agent_descendant(
+    children: &HashMap<u32, Vec<&ProcessEntry>>,
+    root: u32,
+    mut name_for: impl FnMut(&ProcessEntry) -> Option<&'static str>,
+) -> Option<AgentProcess> {
     let mut queue = VecDeque::from([root]);
-    // A torn `ps` snapshot can report a pid as its own ancestor; without this
-    // the walk would spin instead of returning.
+    // A torn snapshot can report a pid as its own ancestor; without this the
+    // walk would spin instead of returning.
     let mut visited = HashSet::from([root]);
     while let Some(pid) = queue.pop_front() {
         for child in children.get(&pid).map(Vec::as_slice).unwrap_or_default() {
-            if let Some(name) = agent_name(&child.comm) {
+            if let Some(name) = name_for(child) {
                 return Some(AgentProcess {
                     pid: child.pid,
                     name,
@@ -87,6 +119,21 @@ pub fn find_agent_descendant(entries: &[ProcessEntry], root: u32) -> Option<Agen
             }
         }
     }
+    None
+}
+
+fn agent_name_for_pid(pid: u32, comm: &str) -> Option<&'static str> {
+    if let Some(name) = agent_name(comm) {
+        return Some(name);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(argv0) = process_argv0(pid) {
+            return agent_name(&argv0);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = pid;
     None
 }
 
@@ -197,12 +244,16 @@ pub struct AgentMonitor {
 }
 
 impl AgentMonitor {
-    pub fn new() -> Self {
+    pub fn new(wake: Option<Wake>) -> Self {
+        Self::with_interval(wake, POLL_INTERVAL)
+    }
+
+    fn with_interval(wake: Option<Wake>, interval: Duration) -> Self {
         let (watch_tx, watch_rx) = mpsc::channel();
         let (results_tx, results_rx) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("lumi-term-agent-scan".to_owned())
-            .spawn(move || watch_loop(watch_rx, results_tx))
+            .spawn(move || watch_loop(watch_rx, results_tx, wake, interval))
             .ok();
         Self {
             watch_tx: Some(watch_tx),
@@ -246,41 +297,75 @@ impl Drop for AgentMonitor {
     }
 }
 
-fn watch_loop(watch_rx: Receiver<Vec<WatchTarget>>, results_tx: Sender<Vec<AgentObservation>>) {
+fn watch_loop(
+    watch_rx: Receiver<Vec<WatchTarget>>,
+    results_tx: Sender<Vec<AgentObservation>>,
+    wake: Option<Wake>,
+    interval: Duration,
+) {
     let mut targets: Vec<WatchTarget> = Vec::new();
+    let mut last_sent: Option<Vec<AgentObservation>> = None;
     loop {
-        match watch_rx.recv_timeout(POLL_INTERVAL) {
-            Ok(next) => targets = next,
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+        if targets.is_empty() {
+            match watch_rx.recv() {
+                Ok(next) => targets = next,
+                Err(_) => return,
+            }
+        } else {
+            match watch_rx.recv_timeout(interval) {
+                Ok(next) => targets = next,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
         }
         if targets.is_empty() {
+            last_sent = None;
             continue;
         }
-        if results_tx.send(scan(&targets)).is_err() {
+        let observations = scan(&targets);
+        if observations.is_empty() {
+            continue;
+        }
+        if last_sent.as_ref() == Some(&observations) {
+            continue;
+        }
+        if results_tx.send(observations.clone()).is_err() {
             return;
+        }
+        last_sent = Some(observations);
+        if let Some(wake) = &wake {
+            wake();
         }
     }
 }
 
 fn scan(targets: &[WatchTarget]) -> Vec<AgentObservation> {
-    // A failed `ps` yields no observations at all rather than a round of
+    // A failed scan yields no observations at all rather than a round of
     // `None`s, so a transient failure cannot look like every agent exited.
     let Some(table) = read_process_table() else {
         return Vec::new();
     };
+    let children = children_by_parent(&table);
     targets
         .iter()
         .map(|target| AgentObservation {
             id: target.id,
             agent: target
                 .shell_pid
-                .and_then(|pid| find_agent_descendant(&table, pid)),
+                .and_then(|pid| find_agent_descendant_live(&children, pid)),
         })
         .collect()
 }
 
 fn read_process_table() -> Option<Vec<ProcessEntry>> {
+    #[cfg(target_os = "macos")]
+    if let Some(table) = read_process_table_libproc() {
+        return Some(table);
+    }
+    read_process_table_ps()
+}
+
+fn read_process_table_ps() -> Option<Vec<ProcessEntry>> {
     let output = Command::new("ps")
         .args(["-axo", "pid,ppid,comm"])
         .stdin(Stdio::null())
@@ -291,6 +376,117 @@ fn read_process_table() -> Option<Vec<ProcessEntry>> {
         return None;
     }
     Some(parse_ps_table(&String::from_utf8_lossy(&output.stdout)))
+}
+
+/// Reads the process table in-process on macOS. `proc_pidinfo` refuses
+/// processes owned by other users, which is fine for the shell trees this
+/// walks; the `ps` fallback covers a libproc failure.
+#[cfg(target_os = "macos")]
+fn read_process_table_libproc() -> Option<Vec<ProcessEntry>> {
+    use std::ffi::c_int;
+    use std::mem::size_of;
+
+    const PROC_ALL_PIDS: u32 = 1;
+    let mut capacity = 4096usize;
+    for _ in 0..4 {
+        let mut pids = vec![0 as c_int; capacity];
+        let bytes = unsafe {
+            libc::proc_listpids(
+                PROC_ALL_PIDS,
+                0,
+                pids.as_mut_ptr().cast(),
+                (pids.len() * size_of::<c_int>()) as c_int,
+            )
+        };
+        if bytes <= 0 {
+            return None;
+        }
+        let filled = bytes as usize / size_of::<c_int>();
+        if filled >= pids.len() {
+            capacity *= 2;
+            continue;
+        }
+        let mut entries = Vec::with_capacity(filled);
+        for pid in pids.into_iter().take(filled) {
+            if pid <= 0 {
+                continue;
+            }
+            let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+            let got = unsafe {
+                libc::proc_pidinfo(
+                    pid,
+                    libc::PROC_PIDTBSDINFO,
+                    0,
+                    (&mut info as *mut libc::proc_bsdinfo).cast(),
+                    size_of::<libc::proc_bsdinfo>() as c_int,
+                )
+            };
+            if got != size_of::<libc::proc_bsdinfo>() as c_int {
+                continue;
+            }
+            entries.push(ProcessEntry {
+                pid: info.pbi_pid,
+                ppid: info.pbi_ppid,
+                comm: c_chars_to_string(&info.pbi_comm),
+            });
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        return Some(entries);
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn c_chars_to_string(chars: &[libc::c_char]) -> String {
+    let bytes = unsafe { std::slice::from_raw_parts(chars.as_ptr().cast::<u8>(), chars.len()) };
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// The path a process was launched with, which keeps symlink names such as
+/// mise shims that `pbi_comm` resolves away.
+#[cfg(target_os = "macos")]
+fn process_argv0(pid: u32) -> Option<String> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut len = 4096usize;
+    let mut buffer = vec![0u8; len];
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buffer.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len < std::mem::size_of::<libc::c_int>() {
+        return None;
+    }
+    let argc = i32::from_ne_bytes(buffer[..4].try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let mut pos = std::mem::size_of::<libc::c_int>();
+    while pos < len && buffer[pos] != 0 {
+        pos += 1;
+    }
+    while pos < len && buffer[pos] == 0 {
+        pos += 1;
+    }
+    let start = pos;
+    while pos < len && buffer[pos] != 0 {
+        pos += 1;
+    }
+    if start == pos {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buffer[start..pos]).into_owned())
 }
 
 /// Posts a desktop notification. Spawned on a throwaway thread because the
@@ -328,6 +524,7 @@ fn escape_applescript(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, mpsc};
 
     const PS_FIXTURE: &str = "  PID  PPID COMM
     1     0 /sbin/launchd
@@ -514,5 +711,83 @@ mod tests {
             ran_for: Duration::ZERO,
         };
         assert!(!barely_seen.should_notify());
+    }
+
+    #[test]
+    fn process_table_contains_this_process() {
+        let table = read_process_table().expect("process table");
+        let me = std::process::id();
+        assert!(
+            table.iter().any(|entry| entry.pid == me),
+            "own pid {me} missing from the process table"
+        );
+    }
+
+    #[test]
+    fn monitor_wakes_once_for_an_unchanged_scan() {
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let wake: Wake = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+        let mut monitor = AgentMonitor::with_interval(Some(wake), Duration::from_millis(50));
+        monitor.set_targets(vec![WatchTarget {
+            id: 1,
+            shell_pid: Some(u32::MAX),
+        }]);
+
+        wake_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first scan should wake the UI");
+        let observations = monitor.poll();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].id, 1);
+        assert_eq!(observations[0].agent, None);
+
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            wake_rx.try_recv().is_err(),
+            "unchanged scans must not keep waking the UI"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn libproc_scan_finds_an_agent_under_a_shell() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let agent_path = dir.path().join("claude");
+        std::os::unix::fs::symlink("/bin/sleep", &agent_path).expect("symlink agent");
+        let config = crate::config::TerminalConfig {
+            shell: Some("/bin/sh".to_owned()),
+            working_directory: Some(dir.path().to_path_buf()),
+            ..crate::config::AppConfig::default().terminal
+        };
+        let mut session =
+            crate::pty::TerminalSession::new(10, 40, &config, None).expect("spawn shell");
+        let shell_pid = session.shell_pid().expect("shell pid");
+        session
+            .write(format!("{} 30\n", agent_path.display()).as_bytes())
+            .expect("start agent");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut found = None;
+        while Instant::now() < deadline {
+            let observations = scan(&[WatchTarget {
+                id: 1,
+                shell_pid: Some(shell_pid),
+            }]);
+            if let Some(agent) = observations
+                .first()
+                .and_then(|observation| observation.agent)
+            {
+                found = Some(agent);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            found.map(|agent| agent.name),
+            Some("claude"),
+            "the libproc table should see the agent under the shell"
+        );
     }
 }

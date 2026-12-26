@@ -1,4 +1,5 @@
 use crate::config::TerminalConfig;
+use crate::wake::Wake;
 use anyhow::{Context, Result};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use std::num::NonZeroU16;
@@ -15,6 +16,12 @@ use vt100::{Color, Parser, Screen};
 /// zero-column terminal is not meaningful, so clamp to one instead of failing.
 fn nonzero(value: u16) -> NonZeroU16 {
     NonZeroU16::new(value).unwrap_or(NonZeroU16::MIN)
+}
+
+fn wake_ui(wake: &Option<Wake>) {
+    if let Some(wake) = wake {
+        wake();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +62,7 @@ pub struct TerminalSession {
 }
 
 impl TerminalSession {
-    pub fn new(rows: u16, cols: u16, config: &TerminalConfig) -> Result<Self> {
+    pub fn new(rows: u16, cols: u16, config: &TerminalConfig, wake: Option<Wake>) -> Result<Self> {
         let pty_system = native_pty_system();
         let pty_pair = pty_system
             .openpty(PtySize {
@@ -99,16 +106,19 @@ impl TerminalSession {
                     match reader.read(&mut buffer) {
                         Ok(0) => {
                             let _ = output_tx.send(Vec::new());
+                            wake_ui(&wake);
                             break;
                         }
                         Ok(bytes_read) => {
                             if output_tx.send(buffer[..bytes_read].to_vec()).is_err() {
                                 break;
                             }
+                            wake_ui(&wake);
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => {
                             let _ = output_tx.send(Vec::new());
+                            wake_ui(&wake);
                             break;
                         }
                     }
@@ -855,7 +865,7 @@ mod tests {
     #[test]
     fn dropping_a_session_kills_and_reaps_the_shell() {
         let config = crate::config::AppConfig::default().terminal;
-        let session = super::TerminalSession::new(10, 40, &config).expect("spawn a session");
+        let session = super::TerminalSession::new(10, 40, &config, None).expect("spawn a session");
         let pid = session.shell_pid().expect("the shell should report a pid");
         assert!(process_exists(pid), "the shell should be running");
 
@@ -876,7 +886,8 @@ mod tests {
     #[test]
     fn shutdown_then_drop_is_idempotent() {
         let config = crate::config::AppConfig::default().terminal;
-        let mut session = super::TerminalSession::new(10, 40, &config).expect("spawn a session");
+        let mut session =
+            super::TerminalSession::new(10, 40, &config, None).expect("spawn a session");
         let pid = session.shell_pid().expect("the shell should report a pid");
 
         session.shutdown();
@@ -892,5 +903,107 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
         assert!(!process_exists(pid), "shell {pid} outlived its session");
+    }
+
+    // ---- reader wakeups ----
+
+    fn cat_session(wake: Option<crate::wake::Wake>) -> super::TerminalSession {
+        let config = crate::config::TerminalConfig {
+            shell: Some("/bin/cat".to_owned()),
+            working_directory: Some(std::env::temp_dir()),
+            ..crate::config::AppConfig::default().terminal
+        };
+        super::TerminalSession::new(10, 40, &config, wake).expect("spawn cat")
+    }
+
+    fn snapshot_text(snapshot: &super::TerminalSnapshot) -> String {
+        snapshot
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn wake_fires_for_output_and_delivers_a_burst() {
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let wake: crate::wake::Wake = std::sync::Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+        let mut session = cat_session(Some(wake));
+
+        session.write(b"hello-wake\r").expect("write");
+        wake_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("output should wake the UI");
+        session.poll_output();
+        session.refresh();
+        assert!(
+            snapshot_text(session.snapshot()).contains("hello-wake"),
+            "the wake must deliver the output that caused it"
+        );
+
+        let burst: String = (0..2_000)
+            .map(|line| format!("burst-{line:04}\r"))
+            .collect();
+        session.write(burst.as_bytes()).expect("write burst");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut wakes = 0;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "burst output never arrived");
+            if wake_rx.recv_timeout(remaining).is_ok() {
+                wakes += 1;
+            }
+            session.poll_output();
+            session.refresh();
+            if snapshot_text(session.snapshot()).contains("burst-1999") {
+                break;
+            }
+        }
+        assert!(wakes > 0, "the burst should wake the UI");
+    }
+
+    #[test]
+    fn idle_session_does_not_wake() {
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let wake: crate::wake::Wake = std::sync::Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+        let mut session = cat_session(Some(wake));
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        session.poll_output();
+        while wake_rx.try_recv().is_ok() {}
+
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            wake_rx.try_recv().is_err(),
+            "an idle session must not wake the UI"
+        );
+    }
+
+    #[test]
+    fn wake_fires_when_the_session_closes() {
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let wake: crate::wake::Wake = std::sync::Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+        let mut session = cat_session(Some(wake));
+
+        session.write(b"\x04").expect("write EOF");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !session.is_closed() {
+            session.poll_output();
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "session never closed");
+            let _ = wake_rx.recv_timeout(remaining);
+        }
+        assert!(session.is_closed());
     }
 }
